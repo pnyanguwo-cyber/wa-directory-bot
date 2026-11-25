@@ -863,14 +863,20 @@ async function fetchMatchingItems(
   if (bizIds.length === 0 || term.length < 3) return out
   const tokens = term.split(/[^a-z0-9]+/).filter(w => w.length >= 2)
   const variants = searchVariants(term)
+  // A nationwide scope can carry thousands of ids; that many in the URL is a
+  // 414, so past a hundred we drop the filter and keep the rows client-side.
+  const scoped = bizIds.length <= 100
+  const allowed = new Set(bizIds)
+  const itemQuery = () => {
+    const req = getSupabase()
+      .from('business_items')
+      .select('business_id, name, price, id, image_url')
+    return scoped ? req.in('business_id', bizIds) : req
+  }
 
   // Name match (existing behaviour): word-tokens ANDed so the item tier keeps
   // up with the tokenized order matcher; single tokens degrade to substring.
-  let nameReq = getSupabase()
-    .from('business_items')
-    .select('business_id, name, price, id, image_url')
-    .in('business_id', bizIds)
-    .eq('is_active', true)
+  let nameReq = itemQuery().eq('is_active', true)
   if (tokens.length >= 2) tokens.forEach(t => { nameReq = nameReq.ilike('name', `%${t}%`) })
   else if (variants.length > 0) {
     nameReq = nameReq.or([term, ...variants].map(v => `name.ilike.%${v}%`).join(','))
@@ -882,11 +888,7 @@ async function fetchMatchingItems(
   // plate"), so those words must find the product even when its name is
   // generic. Projects without the description column simply return an error
   // and we keep the name-only result.
-  let descReq = getSupabase()
-    .from('business_items')
-    .select('business_id, name, price, id, image_url')
-    .in('business_id', bizIds)
-    .eq('is_active', true)
+  let descReq = itemQuery().eq('is_active', true)
   if (tokens.length >= 2) tokens.forEach(t => { descReq = descReq.ilike('description', `%${t}%`) })
   else if (variants.length > 0) {
     descReq = descReq.or([term, ...variants].map(v => `description.ilike.%${v}%`).join(','))
@@ -901,13 +903,25 @@ async function fetchMatchingItems(
   if (descRes.error) {
     console.warn(`[items] description search unavailable: ${descRes.error.message}`)
   }
-  const rows = [
+  let rows = [
     ...((nameRes.data as ItemRow[] | null) || []),
     ...(descRes.error ? [] : ((descRes.data as ItemRow[] | null) || [])),
   ]
+  // Sellers split a product name across fields: "Split meter" on the title and
+  // "electricity" in the caption. When the strict all-words query finds
+  // nothing, widen to any word - for a two-word product term a single hit is
+  // still a real match, and an empty shelf screen is worse than a broad one.
+  if (rows.length === 0 && tokens.length >= 2) {
+    const { data: broad } = await itemQuery()
+      .eq('is_active', true)
+      .or(tokens.flatMap(t => [`name.ilike.%${t}%`, `description.ilike.%${t}%`]).join(','))
+      .limit(200)
+    rows = (broad as ItemRow[] | null) || []
+  }
   const seen = new Set<string>()
   for (const it of rows) {
     if (!it?.id || seen.has(String(it.id))) continue
+    if (!allowed.has(it.business_id)) continue
     seen.add(String(it.id))
     const cur = out.get(it.business_id)
     if (it.price != null) {
@@ -7497,6 +7511,14 @@ async function runSearchAndReply(
     return
   }
 
+  // The shelf index for this town, one query for the whole screen. Names and
+  // categories describe a shop, not what it sells: "Infinity Meter Solutions"
+  // filed under Hardware answers nothing to the words "electricity meter"
+  // unless the products are read too.
+  const scopeItemMap = term.length >= 3
+    ? await fetchMatchingItems(scope.map(b => b.id), term)
+    : new Map<string, { name: string; price: number | null; id?: string; image_url?: string | null }>()
+
   let results: BotResult[] = []
   const candidates = scope.filter(b => bizMatchesQuery(b, term, categoryNames))
   if (candidates.length > 0) {
@@ -7512,10 +7534,9 @@ async function runSearchAndReply(
             : undefined,
         }))
         .sort((x, y) => (x.km ?? 999999) - (y.km ?? 999999))
-      const itemMap = await fetchMatchingItems(ranked.map(r => r.biz.id), term)
-      results = ranked.slice(0, MAX_RESULTS).map(r => ({
+      results = ranked.map(r => ({
         biz: r.biz,
-        item: itemMap.get(r.biz.id) || null,
+        item: scopeItemMap.get(r.biz.id) || null,
         km: r.km,
       }))
     } else {
@@ -7529,11 +7550,30 @@ async function runSearchAndReply(
         city || '',
         seedText
       )) as unknown as BotBusinessRow[]
-      const itemMap = await fetchMatchingItems(ordered.map(b => b.id), term)
-      results = ordered.map(b => ({ biz: b, item: itemMap.get(b.id) || null }))
+      results = ordered.map(b => ({ biz: b, item: scopeItemMap.get(b.id) || null }))
     }
+
+    // Shelf matches the category filter would have hidden. A shop filed under
+    // "Hardware" that sells an electricity split meter must still answer
+    // "electricity meter"; a dead end here is the most expensive screen in the
+    // app. Appended after the name/category hits so their ranking stands, and
+    // the MAX_RESULTS slice later still caps the screen.
+    const shown = new Set(results.map(r => r.biz.id))
+    const extras = scope
+      .filter(b => scopeItemMap.has(b.id) && !shown.has(b.id))
+      .map(b => ({
+        biz: b,
+        item: scopeItemMap.get(b.id)!,
+        km: p.origin && b.lat != null && b.lng != null
+          ? haversineKm(p.origin.lat, p.origin.lng, b.lat, b.lng)
+          : undefined,
+      }))
+      .sort((a, b) => p.origin
+        ? (a.km ?? 999999) - (b.km ?? 999999)
+        : (a.item.price ?? Number.MAX_SAFE_INTEGER) - (b.item.price ?? Number.MAX_SAFE_INTEGER))
+    if (extras.length > 0) results = results.concat(extras)
   } else if (term.length >= 3) {
-    const itemMap = await fetchMatchingItems(scope.map(b => b.id), term)
+    const itemMap = scopeItemMap
     const ownerIds = new Set(itemMap.keys())
     let tmp = scope.filter(b => ownerIds.has(b.id)).map(b => ({ biz: b, item: itemMap.get(b.id)! }))
     if (p.origin) {
