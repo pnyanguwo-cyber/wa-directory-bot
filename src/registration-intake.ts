@@ -19,7 +19,7 @@ import {
 import type { PlanType } from '@wa-directory/shared'
 import type { InteractiveButton } from '@wa-directory/shared'
 import { extractBusinessCardFast, hasRequiredCardField, type FastCardFields } from '../lib/card-ocr.js'
-import { registrationReviewLines } from '../lib/registration-review.js'
+import { registrationField, registrationReviewLines } from '../lib/registration-review.js'
 import { normalizeOwnerPhone } from '../lib/agents.js'
 
 const REGISTRATION_REQUIRED = ['business_name', 'category', 'phone', 'city', 'description'] as const
@@ -57,6 +57,19 @@ function registrationExtractedField(value: string, confidence = 0.7) {
     needs_confirmation: false,
     status: 'suggested' as const,
   }
+}
+
+/** 0771234567, +263 77 123 4567 -> 771234567. Empty for anything that is not
+ * a Zimbabwean mobile (a landline printed on a card is not an owner number). */
+function mobileNational(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '')
+  if (!digits) return ''
+  const national = digits.startsWith('263')
+    ? digits.slice(3)
+    : digits.startsWith('0')
+      ? digits.slice(1)
+      : digits
+  return /^7\d{8}$/.test(national) ? national : ''
 }
 
 function fieldsFromFastCard(fast: FastCardFields) {
@@ -159,12 +172,31 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       regForSelf?: boolean
     }
   ): Promise<void> => {
-    // The owner's number wins over whatever the card says: it is the number the
-    // listing (and its portal account) belongs to.
-    if (opts.onBehalfOf) {
+    // The owner's number wins over whatever the card says: the listing, its
+    // portal account, its orders and its product shelf all key off
+    // businesses.phone, so it must be a number that actually chats with the
+    // bot - the sender, or the owner an admin/agent named. A number printed on
+    // a card is the business line, not proof of ownership: keep it as the
+    // calls number instead of handing the listing to whoever the print says.
+    const cardPhone = registrationField(fields, 'phone')
+    const ownerNumber =
+      normalizeOwnerPhone(opts.onBehalfOf || '') || normalizeOwnerPhone(from)
+    let phoneNote = ''
+    if (ownerNumber) {
+      const differs = !!cardPhone && mobileNational(cardPhone) !== mobileNational(ownerNumber)
       fields = {
         ...fields,
-        phone: registrationExtractedField(opts.onBehalfOf, 1),
+        phone: registrationExtractedField(ownerNumber, 1),
+        ...(differs && !registrationField(fields, 'calls')
+          ? { calls: registrationExtractedField(cardPhone) }
+          : {}),
+      }
+      if (differs) {
+        phoneNote = [
+          `ℹ️ The number on the card (${cardPhone}) is saved as the *calls* number.`,
+          `This listing belongs to +${ownerNumber} - the WhatsApp number that registered it - so photos, orders and edits work here.`,
+          'Reply `Phone: <number>` if a different number should own it.',
+        ].join('\n')
       }
     }
     const missing = REGISTRATION_REQUIRED.filter((key) => !fields?.[key]?.value)
@@ -211,7 +243,7 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
           : '🔍 *We read your business information*'
       await deps.sendText(
         from,
-        `${heading}\n\n${foundBlock}We still need:\n${missingBlock}\n\n${registrationPromptForField(missing[0])}`
+        `${heading}\n\n${foundBlock}${phoneNote ? `${phoneNote}\n\n` : ''}We still need:\n${missingBlock}\n\n${registrationPromptForField(missing[0])}`
       )
       return
     }
@@ -229,7 +261,7 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       missing: 0,
       source: opts.source,
     })
-    await sendRegistrationReview(from, context)
+    await sendRegistrationReview(from, context, phoneNote ? { hint: phoneNote } : {})
   }
 
   const handleImage = async (

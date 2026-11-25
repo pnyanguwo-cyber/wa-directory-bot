@@ -108,6 +108,13 @@ export function parseMoney(raw: string): number | null {
 // inside descriptive text ("stove black 50", "500 ml") stays text because it
 // could be a size or model, not the price.
 const AMOUNT = String.raw`\d[\d.,]*`
+// An amount that opens the message ("100 usd including installation") is the
+// answer to a price question: sellers lead with it. The rest of the line is
+// detail for the description, never a second price.
+const LEADING_PRICE = new RegExp(
+  String.raw`^\s*(?:price\s*(?:is)?\s*:?\s*)?(?:\$\s*|usd\s*|us\$\s*)?(${AMOUNT})\s*(?:usd|us\$|dollars?|bucks?|\$|each)?(?=$|[^\d.,])`,
+  'i'
+)
 const CAPTION_PRICE_PATTERNS: RegExp[] = [
   new RegExp(String.raw`^\s*(${AMOUNT})\s*$`),
   new RegExp(String.raw`\$\s*(${AMOUNT})`, 'i'),
@@ -126,8 +133,30 @@ function captionPriceMatch(caption: string): RegExpExecArray | null {
   return null
 }
 
-/** The price written in a caption, or null when no explicit marker is used. */
+/** "100", "100usd", "100 / 100 usd", "$100", "usd 100", "price 100"
+ * followed by anything at all: the amount is the price and the rest of the line
+ * is description ("100 usd including installation"). */
+export function parseLeadingPrice(text: string): { value: number; rest: string } | null {
+  const m = LEADING_PRICE.exec(text || '')
+  if (!m) return null
+  const value = parseMoney(m[1] || '')
+  if (value == null) return null
+  const rest = text.slice(m.index + m[0].length).trim()
+  // "2 for 100" / "1 x 50": the opening number is a quantity, not the price.
+  const rate = rest.match(/^(?:for|x|×|@)\s*\$?\s*(\d[\d.,]*)/i)
+  if (rate) {
+    const rateValue = parseMoney(rate[1] || '')
+    if (rateValue != null) {
+      return { value: rateValue, rest: rest.slice(rate[0].length).trim() }
+    }
+  }
+  return { value, rest }
+}
+
+/** The price written in a caption, or null when no price is marked or led. */
 export function priceFromCaption(caption: string): number | null {
+  const lead = parseLeadingPrice(caption)
+  if (lead) return lead.value
   const m = captionPriceMatch(caption)
   if (!m) return null
   return parseMoney(m[1] || '')
@@ -136,6 +165,17 @@ export function priceFromCaption(caption: string): number | null {
 /** Caption text with the explicit price bit removed, so it can be kept as a
  * description ("black 4 plate stove $50" → "black 4 plate stove"). */
 export function stripPriceFromCaption(caption: string): string {
+  const lead = parseLeadingPrice(caption)
+  if (lead) {
+    return lead.rest
+      .replace(/\$\s*\d[\d.,]*|\d[\d.,]*\s*\$/g, ' ')
+      .replace(/\b\d[\d.,]*\s*(?:usd|us\$|dollars?|bucks?)\b/gi, ' ')
+      .replace(/(^|[\s/|,;:=+\-])\d[\d.,]*(?=$|[\s/|,;:=+\-])/g, '$1')
+      .replace(/\b(?:usd|us\$|dollars?|bucks?|each|price|cost)\b\s*[:=-]?/gi, ' ')
+      .replace(/^[\s/|,;:.=+-]+|[\s/|,;:.=+-]+$/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  }
   const m = captionPriceMatch(caption)
   if (!m) return caption.trim()
   return `${caption.slice(0, m.index)} ${caption.slice(m.index + m[0].length)}`

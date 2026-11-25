@@ -39,6 +39,9 @@ export interface ChatSessionData {
   // Step 'admin_add_business': an admin is keying in the number that will own
   // a listing added for someone else.
   addingBusiness?: boolean
+  // Step 'admin_confirm_owner': the owner number just keyed in, read back
+  // before the first registration question is asked.
+  pendingOwner?: string
   // A photo sent before the owner number was known. It is read as soon as the
   // number arrives, so an agent does not have to send it twice.
   pendingAgentMedia?: { id: string; caption?: string; messageId?: string }
@@ -84,6 +87,9 @@ export interface ChatSessionData {
   nearby?: boolean
   // 0-based page of the results list (9 businesses per page).
   page?: number
+  // Tappable alternatives offered when a search found nothing, kept so the
+  // button id resolves to the exact term the person was shown.
+  suggestions?: { id: string; term: string; title: string }[]
   // ── Bot pay flow ─────────────────────────────────────────────────────
   // Candidate businesses from a pay search (rows pay1..payN map by index).
   pay_candidates?: { id: string; name: string }[]

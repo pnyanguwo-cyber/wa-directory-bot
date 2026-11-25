@@ -1,0 +1,148 @@
+/**
+ * Go-live notification for a business owner — the message sent when an admin
+ * approves/verifies a listing.
+ *
+ * Replaces the shared notifyBusinessLive() for the bot. That helper addressed
+ * the owner as '+263…'; WhatsApp's Cloud API only accepts a recipient as
+ * digits (E.164 without the '+'). An owner who had never messaged the bot also
+ * has no 24h customer-service window, so free-form text is refused — which
+ * left both the text and the template fallback failing and the owner hearing
+ * nothing at all. Recipients are normalised to digits here.
+ */
+import {
+  getSupabase,
+  sendWhatsAppMessage,
+  sendWhatsAppTemplate,
+  SITE_URL,
+  digitsOnly,
+} from '@wa-directory/shared'
+
+export interface LiveBusiness {
+  id: string
+  name: string
+  phone: string | null
+  slug: string | null
+  username?: string | null
+}
+
+/**
+ * text      — full details delivered directly (owner's window was open)
+ * template  — approved template delivered; portal links still need `welcome`
+ * admin     — owner unreachable, the admin got the details to forward
+ * none      — no usable number on file
+ */
+export type OwnerNotifyResult = 'text' | 'template' | 'admin' | 'none'
+
+// A WhatsApp-registered business never chose a password, so hand over the
+// account-setup link when no portal account exists yet.
+async function portalAccessLines(biz: {
+  id: string
+  username?: string | null
+}): Promise<string[]> {
+  const login = biz.username
+    ? `🔑 Portal: ${SITE_URL}/portal (log in with @${biz.username})`
+    : `🔑 Portal: ${SITE_URL}/portal`
+  try {
+    const supabase = getSupabase()
+    const { data: account } = await supabase
+      .from('business_accounts')
+      .select('id')
+      .eq('business_id', biz.id)
+      .maybeSingle()
+    if (account) return [login]
+    const { data: row } = await supabase
+      .from('businesses')
+      .select('edit_token')
+      .eq('id', biz.id)
+      .maybeSingle()
+    const token = (row as { edit_token?: string | null } | null)?.edit_token || ''
+    if (!token) return [login]
+    return [
+      `🔐 Create your portal password: ${SITE_URL}/account-setup?token=${token}`,
+      `✏️ Edit your listing: ${SITE_URL}/edit?token=${token}`,
+    ]
+  } catch {
+    return [login]
+  }
+}
+
+function liveDetails(biz: LiveBusiness, portalLines: string[], slug: string): string {
+  return [
+    '🎉 *You are live on WA Directory!*',
+    '',
+    `${biz.name} is approved${biz.username ? ` (@${biz.username})` : ''} - customers can find you and your products in search now.`,
+    '',
+    `🏢 Profile: ${SITE_URL}/business/${slug}`,
+    `🌐 Website: ${SITE_URL}/site/${slug}`,
+    ...portalLines,
+    '',
+    '*How to add products to your online shop*',
+    '📸 Send a product photo, then reply or caption it with *name and price* (e.g. *bread $2*) - it lands on your website shop shelf.',
+    '',
+    'Reply *help* anytime.',
+  ].join('\n')
+}
+
+async function alertAdmin(biz: LiveBusiness, lines: string[]): Promise<void> {
+  const admin = digitsOnly(process.env.ADMIN_WHATSAPP || '')
+  if (!admin) return
+  try {
+    await sendWhatsAppMessage(admin, lines.join('\n'))
+  } catch (err) {
+    console.error('[owner-notify] admin alert failed:', err)
+  }
+}
+
+export async function notifyOwnerLive(biz: LiveBusiness): Promise<OwnerNotifyResult> {
+  const to = digitsOnly(biz.phone || '')
+  if (!to || to.length < 10) return 'none'
+
+  const slug = biz.slug || biz.id
+  const portalLines = await portalAccessLines(biz)
+  const details = liveDetails(biz, portalLines, slug)
+
+  // Free-form first: it carries every link and works whenever the owner has
+  // messaged in the last 24h. Digits-only `to` — a '+' is rejected by Meta.
+  const sent = await sendWhatsAppMessage(to, details)
+  if (sent) return 'text'
+
+  // Outside the 24h window only an approved template is allowed through.
+  const templateName = process.env.WHATSAPP_TEMPLATE_APPROVED || 'you_are_live'
+  let templateOk = false
+  try {
+    templateOk = await sendWhatsAppTemplate(to, templateName, [
+      biz.name,
+      `${SITE_URL}/business/${slug}`,
+    ])
+  } catch (e) {
+    console.error('[owner-notify] go-live template failed:', e)
+  }
+  if (templateOk) {
+    // The template is short and has no portal links. Once the owner replies,
+    // the window opens and `welcome <name>` can deliver the full card.
+    return 'template'
+  }
+
+  await alertAdmin(biz, [
+    `⚠️ Go-live message could not reach *${biz.name}* (+${to}).`,
+    'They have never messaged the bot (24h window closed) and the approved template did not go through.',
+    `Ask them to send *hi* to this bot, then run *welcome ${biz.name}* to send these details:`,
+    '',
+    details,
+  ])
+  return 'admin'
+}
+
+/** One-line follow-up for the admin after a verify/welcome run. */
+export function ownerDeliveryLine(result: OwnerNotifyResult, biz: LiveBusiness): string {
+  switch (result) {
+    case 'text':
+      return ''
+    case 'template':
+      return `📨 *${biz.name}* was notified with the approved template. It has no portal links - once they reply *hi*, run *welcome ${biz.name}* so they get the portal and shop links.`
+    case 'admin':
+      return `⚠️ *${biz.name}* could not be reached. The go-live details were sent to you above - ask the owner to reply *hi*, then run *welcome ${biz.name}*.`
+    default:
+      return `⚠️ *${biz.name}* has no usable phone number on file. Set one with *setphone ${biz.name} <number>*, then run *welcome ${biz.name}*.`
+  }
+}

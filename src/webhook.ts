@@ -73,7 +73,7 @@ import { getBotSetting, setBotSetting } from '@wa-directory/shared'
 import { getAiLimitStatus, renderAiLimitNotice } from '@wa-directory/shared'
 import { createListing } from '@wa-directory/shared'
 import { uploadLogoImage } from '@wa-directory/shared'
-import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
+import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
 import { renderSocialReply } from '../lib/social-intent.js'
 import { isSupportRequest } from '../lib/support-intent.js'
 import { withPhoneLock } from '../lib/phone-lock.js'
@@ -96,7 +96,8 @@ import {
   type ListingFormState,
 } from '../lib/listing-intake.js'
 import { aiPatchListing } from '../lib/listing-ai.js'
-import { findBusinessesByName, activateListingForDays, notifyBusinessLive, bestNameSimilarity, startTrialForBusiness, type VerifyCandidate } from '@wa-directory/shared'
+import { findBusinessesByName, activateListingForDays, bestNameSimilarity, startTrialForBusiness, type VerifyCandidate } from '@wa-directory/shared'
+import { notifyOwnerLive, ownerDeliveryLine } from '../lib/owner-notify.js'
 import { imageLuminanceFromUrl } from '@wa-directory/shared'
 import { curatedRelatedTerms } from '@wa-directory/shared'
 import { slugify } from '@wa-directory/shared'
@@ -977,6 +978,47 @@ async function expandRelatedTerms(term: string): Promise<string[]> {
     terms = (gem || []).map(s => (s || '').trim().toLowerCase()).filter(s => s && s !== t)
   }
   return [...new Set(terms)].filter(s => s.length >= 3).slice(0, 4)
+}
+
+/** Two live alternatives for a search that found nothing: a spelling variant,
+ * a close category or a related trade - each checked against the live listings
+ * so a tap can never land on another empty screen. */
+async function emptySearchSuggestions(
+  missTerm: string,
+  scope: BotBusinessRow[]
+): Promise<{ id: string; term: string; title: string }[]> {
+  const seen = new Set([missTerm.trim().toLowerCase()])
+  const candidates: string[] = []
+  const add = (value: string) => {
+    const term = (value || '').trim()
+    const key = term.toLowerCase()
+    if (term.length < 3 || term.length > 22 || seen.has(key)) return
+    seen.add(key)
+    candidates.push(term)
+  }
+  for (const variant of searchVariants(missTerm)) add(variant)
+  const approved = await getApprovedCategories()
+  ;[...approved]
+    .map(row => ({ name: row.name, score: bestNameSimilarity(missTerm, row.name) }))
+    .filter(row => row.score >= 0.5)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2)
+    .forEach(row => add(row.name))
+  for (const term of await expandRelatedTerms(missTerm)) add(term)
+
+  const live: { id: string; term: string; title: string }[] = []
+  for (const term of candidates) {
+    const cat = matchCategoryAgainst(term, approved)
+    const names = await connectedCategoryNames(term, cat)
+    if (!scope.some(b => bizMatchesQuery(b, term, names))) continue
+    live.push({
+      id: `sug_${term.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 16)}`,
+      term,
+      title: `🔎 ${term}`.slice(0, 20),
+    })
+    if (live.length >= 2) break
+  }
+  return live
 }
 
 /** Up to 3 businesses matching related words that are NOT already in the
@@ -2356,9 +2398,11 @@ function cleanDescription(raw: string): string {
     .replace(/\$\s*\d[\d.,]*|\d[\d.,]*\s*\$/g, ' ')
     .replace(/\b(?:usd|us\$)\s*([\d.,]+)/gi, ' ')
     .replace(/\b([\d.,]+)\s*(?:usd|dollars?|bucks?)\b/gi, ' ')
+    // A second, unmarked amount left behind by "100 / 100 usd" is not detail.
+    .replace(/(^|[\s/|,;:=+\-])\d[\d.,]*(?=$|[\s/|,;:=+\-])/g, '$1')
     .replace(PRICE_FILLER, ' ')
-    .replace(/[\s,;:.-]{2,}/g, ' ')
-    .replace(/^[\s,;:.-]+|[\s,;:.-]+$/g, '')
+    .replace(/[\s/,;:|=+-]{2,}/g, ' ')
+    .replace(/^[\s,;:./|=+-]+|[\s,;:./|=+-]+$/g, '')
     .trim()
     .slice(0, 300)
   // "the price is 50" leaves only a filler word - it is not a description.
@@ -2379,6 +2423,15 @@ function parsePriceReply(text: string):
   const t = text.trim()
   if (!t) return { kind: 'description', text: '' }
   if (/^(?:skip|no|none|no price|n\/?a|free|not selling|can'?t say)$/i.test(t)) return { kind: 'skip' }
+
+  // A price answer usually opens with the amount ("100", "100 usd", "$100",
+  // "usd 100", "100 / 100 usd including installation"). Take it as the price
+  // and keep whatever follows as the description.
+  const lead = parseLeadingPrice(t)
+  if (lead) {
+    const description = cleanDescription(lead.rest)
+    return { kind: 'price', value: lead.value, description: description || undefined }
+  }
 
   const money = String.raw`\d[\d.,]*`
   const marked = t.match(
@@ -4635,9 +4688,24 @@ async function handleOwnerNumberEntry(
   text: string,
   session: ChatSession | null
 ): Promise<boolean> {
-  if (session?.step !== 'admin_add_business') return false
+  if (session?.step !== 'admin_add_business' && session?.step !== 'admin_confirm_owner') {
+    return false
+  }
   const clean = text.trim()
   if (!clean) return false
+
+  // Confirming the owner read-back with words instead of the buttons.
+  if (session?.step === 'admin_confirm_owner') {
+    if (/^(?:yes|y|correct|right|ok|okay|confirm|sure|\u2705|\ud83d\udc4d)$/i.test(clean)) {
+      await confirmOwnerAndStart(from)
+      return true
+    }
+    if (/^(?:no|n|wrong|change|different|\u274c|\u270f\ufe0f?)$/i.test(clean)) {
+      await promptOwnerNumber(from, !(await isBotAdmin(from)))
+      return true
+    }
+    // Anything else is read as the corrected number below.
+  }
 
   if (/^cancel$/i.test(clean)) {
     await resetForNewSearch(from, session)
@@ -4679,6 +4747,41 @@ async function handleOwnerNumberEntry(
     return true
   }
 
+  // Read the number back before a single question is asked. A wrong digit
+  // here hands the portal, the shop and every order to a stranger.
+  await saveSession(from, 'admin_confirm_owner', {
+    addingBusiness: true,
+    pendingOwner: owner,
+    ...(session?.data.pendingAgentMedia?.id
+      ? { pendingAgentMedia: session.data.pendingAgentMedia }
+      : {}),
+  } as ChatSessionData)
+  await sendInteractiveButtons(
+    from,
+    [
+      '👤 *Owner check*',
+      '',
+      `Owner: +${owner} — correct?`,
+      '',
+      'This number owns the listing, the portal and every customer order. It is *not* your number unless you are registering your own business.',
+    ].join('\n'),
+    [
+      { id: 'reg_owner_ok', title: '✅ Correct' },
+      { id: 'reg_owner_retry', title: '☎️ Change number' },
+      { id: 'reg_cancel', title: '✖ Cancel' },
+    ]
+  )
+  return true
+}
+
+/** Owner confirmed: open the registration, reading any photo already sent. */
+async function confirmOwnerAndStart(from: string): Promise<void> {
+  const session = await getSession(from)
+  const owner = normalizeRegistrationOwner(session?.data.pendingOwner || '')
+  if (!owner) {
+    await sendWhatsAppMessage(from, 'That owner number expired - send *register* to start again.')
+    return
+  }
   const pending = session?.data.pendingAgentMedia
   await resetForNewSearch(from, session)
   await startImageFirstRegister(from, { onBehalfOf: owner })
@@ -4697,7 +4800,6 @@ async function handleOwnerNumberEntry(
       )
     }
   }
-  return true
 }
 
 /** Agent-only gate: outside an open registration, every message is redirected
@@ -4709,7 +4811,7 @@ async function handleAgentTurn(
   action: string,
   media?: { id: string; caption: string; messageId: string } | null
 ): Promise<boolean> {
-  if (session?.step === 'admin_add_business') {
+  if (session?.step === 'admin_add_business' || session?.step === 'admin_confirm_owner') {
     if (media?.id) {
       // A new photo replaces the one waiting for the owner number.
       await promptOwnerNumber(from, true, media)
@@ -4769,6 +4871,10 @@ async function handleAgentTurn(
           : ''
       if (owner) await startImageFirstRegister(from, { onBehalfOf: owner })
       else await promptOwnerNumber(from, true)
+      return true
+    }
+    if (action === 'reg_owner_ok') {
+      await confirmOwnerAndStart(from)
       return true
     }
     if (action === 'reg_owner_retry') {
@@ -6092,9 +6198,9 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         `✅ *${biz.name}* approved - ${TRIAL_PLAN_LABEL} started (until ${until}, ${TRIAL_DAYS} days).`
       )
       if (biz.phone) {
-        await notifyBusinessLive(biz)
+        const delivery = await notifyOwnerLive(biz)
         await sendWhatsAppMessage(
-          biz.phone,
+          digitsOnly(biz.phone),
           [
             `🆓 *${TRIAL_PLAN_LABEL} active*`,
             '',
@@ -6102,6 +6208,10 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
             'We will remind you before it ends.',
           ].join('\n')
         )
+        const note = ownerDeliveryLine(delivery, biz)
+        if (note) await sendWhatsAppMessage(from, note)
+      } else {
+        await sendWhatsAppMessage(from, ownerDeliveryLine('none', biz))
       }
       return true
     }
@@ -6144,9 +6254,9 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
           `✅ *${biz.name}* approved - ${TRIAL_PLAN_LABEL} started (until ${until}, ${TRIAL_DAYS} days).`
         )
         if (biz.phone) {
-          await notifyBusinessLive(biz)
+          const delivery = await notifyOwnerLive(biz)
           await sendWhatsAppMessage(
-            biz.phone,
+            digitsOnly(biz.phone),
             [
               `🆓 *${TRIAL_PLAN_LABEL} active*`,
               '',
@@ -6154,6 +6264,10 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
               'We will remind you before it ends.',
             ].join('\n')
           )
+          const note = ownerDeliveryLine(delivery, biz)
+          if (note) await sendWhatsAppMessage(from, note)
+        } else {
+          await sendWhatsAppMessage(from, ownerDeliveryLine('none', biz))
         }
         return true
       }
@@ -6172,7 +6286,11 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         // Always notify the owner — verifying your own listing still deserves
         // the go-live message with all the links (profile, website, portal).
         if (biz.phone) {
-          await notifyBusinessLive(biz)
+          const delivery = await notifyOwnerLive(biz)
+          const note = ownerDeliveryLine(delivery, biz)
+          if (note) await sendWhatsAppMessage(from, note)
+        } else {
+          await sendWhatsAppMessage(from, ownerDeliveryLine('none', biz))
         }
       } else {
         await getSupabase().from('businesses').update({ verified: true }).eq('id', biz.id)
@@ -6213,8 +6331,75 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
       await sendWhatsAppMessage(from, `*${biz.name}* has no phone number on file, so there is nowhere to send the details.`)
       return true
     }
-    await notifyBusinessLive(biz)
-    await sendWhatsAppMessage(from, `📤 Go-live details re-sent to *${biz.name}* (+${digitsOnly(biz.phone)}).`)
+    const delivery = await notifyOwnerLive(biz)
+    await sendWhatsAppMessage(
+      from,
+      delivery === 'text'
+        ? `📤 Go-live details re-sent to *${biz.name}* (+${digitsOnly(biz.phone)}).`
+        : `📤 Go-live details for *${biz.name}* (+${digitsOnly(biz.phone)}) could not be delivered directly.\n\n${ownerDeliveryLine(delivery, biz)}`
+    )
+    return true
+  }
+
+  // Repair a listing whose owner number was read off a card (or keyed) wrong.
+  // Everything the owner gets — go-live messages, product photos, orders — is
+  // tied to businesses.phone, so a wrong number means they hear nothing and a
+  // product photo answers "no live shop for this number".
+  const setPhoneCmd = clean.match(/^(?:setphone|ownerphone)\s+([\s\S]+)$/i)
+  if (setPhoneCmd) {
+    const raw = setPhoneCmd[1].trim()
+    const phoneMatch = raw.match(/(?:\+?263|0)\s?7[\d\s.\-]{8,11}$/)
+    if (!phoneMatch || phoneMatch.index === 0) {
+      await sendWhatsAppMessage(
+        from,
+        'Use *setphone <business name> <number>* - e.g. *setphone Diamond tradings 0771234567*.'
+      )
+      return true
+    }
+    const nameArg = raw.slice(0, phoneMatch.index).trim()
+    const phoneDigits = phoneMatch[0].replace(/\D/g, '')
+    const nat = phoneDigits.startsWith('263')
+      ? phoneDigits.slice(3)
+      : phoneDigits.replace(/^0/, '')
+    if (nat.length !== 9 || !nat.startsWith('7')) {
+      await sendWhatsAppMessage(from, 'That does not look like a Zimbabwean mobile number. Use e.g. *0771234567*.')
+      return true
+    }
+    const newPhone = `263${nat}`
+    const matches = await findBusinessesByName(nameArg)
+    if (!matches.length) {
+      await sendWhatsAppMessage(from, `No business close to *${nameArg}*. Check the spelling, or use *pending*.`)
+      return true
+    }
+    const exact = matches.find(b => bestNameSimilarity(nameArg, b.name) === 1)
+    const biz = exact || matches[0]
+    if (!exact && bestNameSimilarity(nameArg, biz.name) < 0.82) {
+      await sendWhatsAppMessage(
+        from,
+        [`🤔 Did you mean *${biz.name}*? Reply *setphone ${biz.name} ${nat}* to confirm.`, '', ...matches.slice(0, 5).map((b, i) => `${i + 1}. ${b.name}`)].join('\n')
+      )
+      return true
+    }
+    const oldPhone = digitsOnly(biz.phone || '')
+    const { error } = await getSupabase()
+      .from('businesses')
+      .update({ phone: newPhone })
+      .eq('id', biz.id)
+    if (error) {
+      await sendWhatsAppMessage(from, `❌ Could not update the number for *${biz.name}*: ${error.message}`)
+      return true
+    }
+    await sendWhatsAppMessage(
+      from,
+      [
+        `✅ Owner number for *${biz.name}* is now +${newPhone}.`,
+        ...(oldPhone && oldPhone !== newPhone ? [`Was +${oldPhone}.`] : []),
+        '',
+        'That number now receives the go-live and account messages, and product photos sent from it land on the shop shelf.',
+        ...(biz.verified ? [] : ['The listing is still unverified - run *verify ' + biz.name + '* to approve it.']),
+        `Run *welcome ${biz.name}* to send them the links.`,
+      ].join('\n')
+    )
     return true
   }
 
@@ -6305,6 +6490,15 @@ async function handleAction(from: string, session: ChatSession | null, action: s
       }
       return
     }
+  }
+
+  // Tapped "no results" alternative: run the exact term the person saw.
+  if (action.startsWith('sug_')) {
+    const current = await getSession(from)
+    const pick = (current?.data.suggestions || []).find(s => s.id === action)
+    if (pick) await dispatchSearch(from, pick.term)
+    else await sendWhatsAppMessage(from, 'That suggestion has expired - send your search again.')
+    return
   }
 
   // ── #1 bidding callbacks (business owners) ───────────────────────────
@@ -7147,6 +7341,9 @@ async function handleAction(from: string, session: ChatSession | null, action: s
       else await startImageFirstRegister(from)
       return
     }
+    case 'reg_owner_ok':
+      await confirmOwnerAndStart(from)
+      return
     case 'reg_owner_retry':
       await promptOwnerNumber(from, await isAgent(from))
       return
@@ -7519,10 +7716,24 @@ async function runSearchAndReply(
     // S18.5 demand radar: this failed search is a live lead for subscribed
     // suppliers (masked/sensitive terms never reach demand_events).
     emitDemandSearch({ term: missTerm, city: city || '', resultCount: 0, buyer: from }).catch(() => {})
+    // A dead end is the most expensive screen: offer the closest live
+    // alternatives, then the need board, instead of only "nothing found".
+    const suggestions = await emptySearchSuggestions(missTerm, scope)
+    await saveSession(from, 'browse', {
+      ...pendingFields(await getSession(from)),
+      lastTerm: missTerm,
+      lastCity: city || null,
+      suggestions,
+    })
     await sendInteractiveButtons(
       from,
-      `${renderEmptyResults(missTerm)}\n\n🛒 Or let suppliers find it: I post this exact need and they quote you right here.`,
-      [{ id: 'need_more', title: '🛒 Post as a need' }],
+      suggestions.length
+        ? `${renderEmptyResults(missTerm)}\n\nClose matches you can tap, or post it as a need:`
+        : `${renderEmptyResults(missTerm)}\n\n🛒 Or let suppliers find it: I post this exact need and they quote you right here.`,
+      [
+        ...suggestions.map(s => ({ id: s.id, title: s.title })),
+        { id: 'need_more', title: '🛒 Post as a need' },
+      ],
       opts?.replyTo
     )
     return
@@ -8612,6 +8823,31 @@ async function sendMyOrders(from: string, session: ChatSession | null) {
   )
 }
 
+/** "Same as last time" for shopping: reuse this buyer's most recent order
+ * lines and re-run the normal verify screen, so nothing is ever re-ordered
+ * without a fresh confirmation. */
+async function repeatLastOrder(from: string, session: ChatSession | null): Promise<boolean> {
+  const { data } = await getSupabase()
+    .from('supply_orders')
+    .select('lines, token')
+    .eq('buyer_phone', digitsOnly(from))
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  const row = data as { lines?: SupplyOrderLine[]; token?: string } | null
+  const usable = (row?.lines || []).filter(l => l && l.name && Number(l.qty) > 0)
+  if (!usable.length) return false
+  const tail = usable
+    .map(l => `${Math.max(1, Math.round(Number(l.qty) || 1))} ${l.name}`)
+    .join(', ')
+  await sendWhatsAppMessage(
+    from,
+    `🔁 Reusing your last order${row?.token ? ` (${row.token})` : ''}: ${tail}.\nChecking the shelves - you confirm before anything is sent.`
+  )
+  await typedOrderFromText(from, session, tail)
+  return true
+}
+
 /** Small lookup strip used by the typed-order teach message. */
 async function bizNameById(id: string): Promise<string> {
   const { data } = await getSupabase()
@@ -9633,7 +9869,10 @@ export async function POST(request: Request) {
         // ── Admin command suite (owner + allowlisted numbers) ───────────
         if (fromIsAdmin) {
           // The owner-number step belongs to both admins and agents.
-          if (session?.step === 'admin_add_business' && text) {
+          if (
+            text &&
+            (session?.step === 'admin_add_business' || session?.step === 'admin_confirm_owner')
+          ) {
             if (await handleOwnerNumberEntry(from, text, session)) continue
           }
           // A tapped admin button carries its command in the id, so treat the
@@ -10395,6 +10634,39 @@ export async function POST(request: Request) {
         if (social) {
           appendTranscript(from, text)
           await sendWhatsAppMessage(from, social.kind === 'help' ? await helpText(from) : social.body)
+          continue
+        }
+
+        // "Same as last time": repeat the last search, or rebuild the last
+        // order from this buyer's history. Returning buyers should never have
+        // to retype what the bot already has.
+        const repeatTail = lower.trim().replace(/[.!?]+$/, '')
+        const wantsLastOrder =
+          /^(?:last|previous|same)\s+order$|^order\s+again$|^reuse\s+(?:my\s+)?(?:last|previous)\s+order$|^the\s+usual$/.test(repeatTail)
+        const wantsLastSearch =
+          /^(?:again|same(?:\s+as)?(?:\s+(?:last\s+time|before))?|repeat(?:\s+(?:that|last\s+search|the\s+search))?|last\s+search|previous\s+search)$/.test(repeatTail)
+        if (!dataEntryLocked && (wantsLastOrder || wantsLastSearch)) {
+          appendTranscript(from, text)
+          if (wantsLastOrder && (await repeatLastOrder(from, session))) continue
+          const lastTerm = (session?.data.lastTerm || '').trim()
+          if (lastTerm) {
+            const lastCity =
+              session?.data.lastCity && session.data.lastCity !== 'Near you'
+                ? session.data.lastCity
+                : null
+            await runSearchAndReply(from, {
+              term: lastTerm,
+              city: lastCity,
+              nationwide: !lastCity,
+            })
+            continue
+          }
+          await sendWhatsAppMessage(
+            from,
+            wantsLastOrder
+              ? 'I have no earlier order to reuse - type *order 2 bread* and I will find it.'
+              : 'I have no earlier search saved - send what you need plus your town, e.g. *bread harare*.'
+          )
           continue
         }
 
