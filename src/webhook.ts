@@ -42,13 +42,6 @@ import {
   type PendingOrder,
   type ShelfBatchItem,
   type ItemBatch,
-  getCart,
-  addToCart,
-  updateCartQty,
-  removeFromCart,
-  clearCart,
-  getCartSummary,
-  type CartItem,
 } from '../lib/chat-session.js'
 import { fetchBusinessItems } from '@wa-directory/shared'
 import { compileOrderText } from '@wa-directory/shared'
@@ -1080,14 +1073,8 @@ function sanitizeLocationInput(raw: string): string {
   return t.replace(/\S+/g, w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
 }
 
-/** Drop the open step but keep the cart — changing what you are shopping for
- * must never empty what you already picked. */
-async function resetForNewSearch(from: string, session: ChatSession | null) {
-  const cart = session?.data.cart
-  if (cart && cart.length) {
-    await saveSession(from, 'idle', { cart })
-    return
-  }
+/** Drop the open step so the next message starts clean. */
+async function resetForNewSearch(from: string, _session: ChatSession | null) {
   await clearSession(from)
 }
 
@@ -6913,72 +6900,14 @@ async function handleAction(from: string, session: ChatSession | null, action: s
     return
   }
 
-  // Add item to cross-business cart
-  const addToCartMatch = action.match(/^add_to_cart_(.+)$/)
-  if (addToCartMatch) {
-    const itemId = addToCartMatch[1]
-    await handleAddToCart(from, session, itemId, msgId)
-    return
-  }
-
-  // View cart
-  if (action === 'view_cart') {
-    await handleViewCart(from, session)
-    return
-  }
-
-  // Back from the cart's confirm screen to the quantity controls.
-  if (action === 'cart_edit') {
-    const cur = await loadCartSession(from, session)
-    const data = { ...(cur?.data || {}), pendingOrder: undefined }
-    await saveSession(from, 'browse', data)
-    await handleViewCart(from, { phone: from, step: 'browse', data })
-    return
-  }
-
-  // Change quantity: cart_item_<itemId> opens the item, cart_inc|dec|del_<id>
-  const cartItemMatch = action.match(/^cart_item_(.+)$/)
-  if (cartItemMatch) {
-    const cartSession = await loadCartSession(from, session)
-    await sendCartItemScreen(from, cartSession?.data || {}, cartItemMatch[1])
-    return
-  }
-  const cartQtyMatch = action.match(/^cart_(inc|dec|del)_(.+)$/)
-  if (cartQtyMatch) {
-    const [, op, itemId] = cartQtyMatch
-    session = await loadCartSession(from, session)
-    if (!session) {
-      await sendWhatsAppMessage(from, 'That cart has expired - add your items again and reply *cart*.')
-      return
-    }
-    const item = getCart(session.data).find(c => c.itemId === itemId)
-    if (!item) {
-      await sendWhatsAppMessage(from, 'That item is no longer in your cart.')
-      return
-    }
-    const data =
-      op === 'del'
-        ? removeFromCart(session.data, item.businessId, itemId)
-        : updateCartQty(session.data, item.businessId, itemId, item.qty + (op === 'inc' ? 1 : -1))
-    await saveSession(from, session.step, data)
-    if (getCart(data).some(c => c.itemId === itemId)) {
-      await sendCartItemScreen(from, data, itemId)
-    } else {
-      await sendWhatsAppMessage(from, `🗑 Removed *${item.itemName}*.`)
-      await handleViewCart(from, { ...session, data })
-    }
-    return
-  }
-
-  // Checkout cart (send orders to suppliers)
-  if (action === 'checkout_cart') {
-    await handleCheckoutCart(from, session)
-    return
-  }
-
-  // Clear cart
-  if (action === 'clear_cart') {
-    await handleClearCart(from, session)
+  // 🛒 The cart is retired. Old cart buttons still sit in people's chat
+  // history, so a tap gets one calm line and the way forward instead of
+  // "that option isn't available".
+  if (/^(?:add_to_cart_|view_cart$|cart_|checkout_cart$|clear_cart$)/.test(action)) {
+    await sendWhatsAppMessage(
+      from,
+      '🛒 The cart is retired. Tap 💬 *Chat on WhatsApp* on the shop you want and settle the order with them there.'
+    )
     return
   }
 
@@ -7451,31 +7380,28 @@ async function sendResultsListPage(
       : renderResultsListBody(termDisplay, cityLabel, cards.length, page)
   await sendInteractiveList(from, body, resultRows(cards, page), 'Choose a business', replyTo)
 
-  // 📸 One-tap product photo: the cheapest matching item that has a photo.
-  // Only when the search actually matched products — service-only results
-  // (plumbers, builders…) get no photo button.
+  // One follow-up message, never two: 📸 the cheapest matching item that has
+  // a photo (only when products matched — service-only results get no photo
+  // button) and "Did you mean…?" related words share WhatsApp's 3-button cap.
+  // Three separate bubbles for one search read as a notification storm.
+  const buttons: InteractiveButton[] = []
+  const lines: string[] = []
   const photoItem = cheapestSearchPhotoItem(cards)
   if (photoItem) {
-    await sendInteractiveButtons(
-      from,
-      `Want a peek at *${photoItem.name}*? I can show its photo right here - no need to open the shop.`,
-      [{ id: `see_photo_${photoItem.id}`, title: '📸 See product photo' }],
-      replyTo
-    )
+    buttons.push({ id: `see_photo_${photoItem.id}`, title: '📸 See product photo' })
+    lines.push(`📸 A peek at *${photoItem.name}* - no need to open the shop.`)
   }
-
-  // S20 "Did you mean…?": the related trades/brands already have shops in
-  // the list above (labelled by term); these buttons search the rest.
   if (page === 0 && relatedTerms?.length) {
-    await sendInteractiveButtons(
-      from,
-      `Also showing shops related to *${termDisplay}* in the list above - or tap to search:`,
-      relatedTerms.slice(0, 3).map(t => ({
+    for (const t of relatedTerms.slice(0, 3 - buttons.length)) {
+      buttons.push({
         id: `relsearch_${encodeURIComponent(t)}`,
         title: t.charAt(0).toUpperCase() + t.slice(1),
-      })),
-      replyTo
-    )
+      })
+    }
+    lines.push(`Related to *${termDisplay}* - tap another word to search it:`)
+  }
+  if (buttons.length) {
+    await sendInteractiveButtons(from, lines.join('\n'), buttons, replyTo)
   }
 }
 
@@ -8141,8 +8067,6 @@ async function commitPendingOrder(from: string, session: ChatSession | null) {
     ...session.data,
     pendingOrder: undefined,
     lastScreen: 'list',
-    // A committed cart is done — empty it so the next tap starts fresh.
-    cart: [],
   })
   await sendWhatsAppMessage(
     from,
@@ -9030,12 +8954,22 @@ async function handleBrowseItems(
     return
   }
 
-  // One atomic card per item: image header + body + Add to cart button.
+  // One atomic card per item: image header + body + the shop's chat button.
+  // The cart is retired - a buyer who likes the price talks to the shop.
+  const { data: shop } = await supabase
+    .from('businesses')
+    .select('phone, phone_type')
+    .eq('id', businessId)
+    .maybeSingle()
+  const chatable = !!digitsOnly(shop?.phone || '') && shop?.phone_type !== 'voice'
   for (const item of items) {
     const body = `*${item.name}*${item.price != null ? `\n${monoUSD(item.price)}` : ''}`
-    await sendInteractiveImageCard(from, body, item.image_url || null, [
-      { id: `add_to_cart_${item.id}`, title: '🧺 Add to cart' },
-    ])
+    await sendInteractiveImageCard(
+      from,
+      body,
+      item.image_url || null,
+      chatable ? [{ id: `cta_chat_${businessId}`, title: '💬 Chat on WhatsApp' }] : []
+    )
   }
 
   // Pagination / end navigation
@@ -9085,8 +9019,10 @@ async function handleItemPhoto(from: string, itemId: string) {
 
   const digits = (b?.phone || '').replace(/[^0-9]/g, '')
   const chatable = !!digits && b?.phone_type !== 'voice'
-  const buttons: InteractiveButton[] = [{ id: `add_to_cart_${row.id}`, title: '🧺 Add to cart' }]
-  if (chatable) buttons.push({ id: `cta_chat_${b!.id}`, title: '💬 Chat on WhatsApp' })
+  // Photo first, then the one action left: talk to the shop. No cart.
+  const buttons: InteractiveButton[] = chatable
+    ? [{ id: `cta_chat_${b!.id}`, title: '💬 Chat on WhatsApp' }]
+    : []
 
   await sendInteractiveImageCard(
     from,
@@ -9124,13 +9060,14 @@ async function handlePhotoPick(from: string, businessId: string) {
   await sendInteractiveList(from, '📸 Which item would you like to see?', rows, '📸 Pick an item')
 }
 
-/** 💬 Chat on WhatsApp.
+/** 💬 Chat on WhatsApp - one tap, straight into the chat.
  *
- * The old CTA opened the /go redirect in WhatsApp's in-app browser, which
- * handed the wa.me link to the phone's DEFAULT WhatsApp handler. Anyone using
- * WhatsApp Business was pushed into personal WhatsApp. A WhatsApp contact
- * card is handled inside the app the customer is already in, so the message
- * button opens WhatsApp Business instead. */
+ * A contact card made people save the shop first, then find it in their list
+ * before they could type anything. Now the message carries a native button
+ * that opens the wa.me deep link: WhatsApp itself handles it, so the customer
+ * lands in a chat composer with the shop, no data-hungry web page in between.
+ * The number is spelled out in the body, so the tap still works if a customer
+ * copies it by hand. */
 async function handleCtaChat(from: string, businessId: string) {
   const { data: b } = await getSupabase()
     .from('businesses')
@@ -9157,210 +9094,12 @@ async function handleCtaChat(from: string, businessId: string) {
     : digits.startsWith('0')
       ? `263${digits.slice(1)}`
       : digits
-  await sendContactCard(from, name, intl)
-  await sendWhatsAppMessage(
+  await sendCtaUrl(
     from,
-    [
-      `💬 *Chat with ${name}*`,
-      '',
-      'Tap the contact above, then *Message* to open the chat.',
-      'This stays in the app you are using - WhatsApp Business included - so you are not pushed into personal WhatsApp.',
-      '',
-      `Number: +${intl}`,
-    ].join('\n')
+    `💬 *Chat with ${name}*\n\nTap below to open their chat - or message +${intl} directly.`,
+    '💬 Chat now',
+    `https://wa.me/${intl}`
   )
-}
-
-async function handleAddToCart(from: string, session: ChatSession | null, itemId: string, msgId?: string) {
-  // A tap can arrive long after the browse session expired; the item id in the
-  // button is enough to start the cart, so never drop the tap on a null session.
-  session = await loadCartSession(from, session)
-  // Find item details
-  const { data: item } = await getSupabase()
-    .from('business_items')
-    .select('id, name, price, image_url, business_id, businesses(name)')
-    .eq('id', itemId)
-    .single()
-
-  if (!item) {
-    await sendWhatsAppMessage(from, 'Item not found.')
-    return
-  }
-
-  const updatedData = addToCart(session?.data || {}, {
-    businessId: item.business_id,
-    businessName: (item.businesses as any)?.name || 'Shop',
-    itemId: item.id,
-    itemName: item.name,
-    price: item.price || 0,
-    qty: 1,
-    imageUrl: item.image_url || undefined,
-  })
-
-  await saveSession(from, session?.step || 'idle', updatedData)
-  await sendInteractiveButtons(
-    from,
-    `✅ Added *${item.name}* to your cart.`,
-    [
-      { id: 'view_cart', title: '🛒 View cart' },
-      { id: 'new_search', title: '🔍 Search more' },
-    ]
-  )
-}
-
-/** Cart handlers can arrive with no in-memory session (a shelved or 'idle'
- * row reads as none) while the cart itself still lives on that row. */
-async function loadCartSession(from: string, session: ChatSession | null): Promise<ChatSession | null> {
-  return session ?? (await getSession(from))
-}
-
-/** Cart text: numbered lines so the pick-list below can refer to them, with
- * quantities and per-shop subtotals. */
-function renderCartBody(summary: ReturnType<typeof getCartSummary>): string {
-  let n = 0
-  const lines = [`🛒 *Your Cart* (${summary.totalItems} item${summary.totalItems === 1 ? '' : 's'})`, '']
-  for (const group of summary.groups) {
-    lines.push(`🏪 *${group.businessName}* - ${monoUSD(group.subtotal).replace(/`/g, '')}`)
-    for (const item of group.items) {
-      n += 1
-      lines.push(`  ${n}. ${item.itemName} ×${item.qty} - ${monoUSD(item.price * item.qty).replace(/`/g, '')}`)
-    }
-    lines.push('')
-  }
-  lines.push(`*Grand Total: ${monoUSD(summary.grandTotal).replace(/`/g, '')}*`)
-  return lines.join('\n')
-}
-
-/** One cart line's quantity screen: ➕ / ➖ / remove, three buttons exactly. */
-async function sendCartItemScreen(from: string, data: ChatSessionData, itemId: string) {
-  const item = getCart(data).find(c => c.itemId === itemId)
-  if (!item) {
-    await sendWhatsAppMessage(from, 'That item is no longer in your cart.')
-    return
-  }
-  await sendInteractiveButtons(
-    from,
-    [
-      `*${item.itemName}*`,
-      `🏪 ${item.businessName}`,
-      '',
-      `Quantity: *${item.qty}* · ${monoUSD(item.price * item.qty).replace(/`/g, '')}`,
-      '',
-      'Tap ➕ or ➖ to change it, or 🛒 *cart* to see the whole cart.',
-    ].join('\n'),
-    [
-      { id: `cart_inc_${item.itemId}`, title: '➕ Add one' },
-      { id: `cart_dec_${item.itemId}`, title: '➖ Remove one' },
-      { id: `cart_del_${item.itemId}`, title: '🗑 Remove' },
-    ]
-  )
-}
-
-async function handleViewCart(from: string, session: ChatSession | null) {
-  session = await loadCartSession(from, session)
-  const summary = getCartSummary(session?.data || {})
-  if (!summary.totalItems) {
-    await sendWhatsAppMessage(
-      from,
-      '🛒 Your cart is empty.\nSearch for a shop, open an item and tap *Add to cart* - or send *menu*.'
-    )
-    return
-  }
-
-  const items = summary.groups.flatMap(g => g.items)
-  const body = renderCartBody(summary)
-  // The pick-list body shares WhatsApp's 1024-char cap with the text above it,
-  // so a big cart gets a compact header and keeps the numbered rows instead.
-  const listBody =
-    body.length <= 900
-      ? `${body}\n\nTap an item to change its quantity.`
-      : `🛒 *Your Cart* (${summary.totalItems} item${summary.totalItems === 1 ? '' : 's'}) · ${monoUSD(summary.grandTotal).replace(/`/g, '')} from ${summary.groups.length} shop${summary.groups.length === 1 ? '' : 's'}\n\nTap an item to change its quantity.`
-
-  await sendInteractiveList(
-    from,
-    listBody,
-    items.slice(0, 10).map((item, i) => ({
-      id: `cart_item_${item.itemId}`,
-      title: `${i + 1}. ${item.itemName}`,
-      description: `×${item.qty} · ${monoUSD(item.price * item.qty).replace(/`/g, '')}`,
-    })),
-    'Change quantity'
-  )
-
-  await sendInteractiveButtons(from, 'Ready to order?', [
-    { id: 'checkout_cart', title: '✅ Send all orders' },
-    { id: 'clear_cart', title: '🗑️ Clear cart' },
-    { id: 'new_search', title: '🔍 Search more' },
-  ])
-}
-
-async function handleCheckoutCart(from: string, session: ChatSession | null) {
-  session = await loadCartSession(from, session)
-  const summary = getCartSummary(session?.data || {})
-  if (!summary.totalItems) {
-    await sendWhatsAppMessage(
-      from,
-      '🛒 Nothing to send yet - add an item first, then reply *checkout*.'
-    )
-    return
-  }
-
-  // Resolve each shop's WhatsApp target and town once, then hand the cart to
-  // the same verify screen the typed-order flow uses — so the quantities the
-  // buyer just set are what the confirm card, the supply_orders rows and the
-  // supplier message all show. Nothing is sent until they confirm.
-  const { data: shopRows } = await getSupabase()
-    .from('businesses')
-    .select('id, phone, phone_type, whatsapp_link, city')
-    .in('id', summary.groups.map(g => g.businessId))
-  const shops = new Map(
-    (
-      (shopRows as
-        | { id: string; phone: string | null; phone_type: string | null; whatsapp_link: string | null; city: string | null }[]
-        | null) || []
-    ).map(r => [r.id, r])
-  )
-
-  const groups: PendingGroup[] = []
-  for (const group of summary.groups) {
-    const shop = shops.get(group.businessId)
-    groups.push({
-      businessId: group.businessId,
-      businessName: group.businessName,
-      supplierDigits: shop
-        ? await cartWaDigits(shop.phone_type, shop.phone || '', shop.whatsapp_link)
-        : '',
-      city: shop?.city || undefined,
-      lines: group.items.map(i => ({ name: i.itemName, qty: i.qty, price: i.price })),
-    })
-  }
-
-  const photos = session?.data.pendingOrder?.photos || []
-  const pendingOrder: PendingOrder = { groups, photos }
-  await saveSession(from, 'order', { ...(session?.data || {}), pendingOrder })
-  await sendWhatsAppMessage(
-    from,
-    `${renderOrderVerify(groups, 'Tap ✅ to send these orders, or 🛒 to change quantities.')}\n\n` +
-      (photos.length
-        ? `📸 ${photos.length} photo${photos.length === 1 ? '' : 's'} attached. Send another, or tap ✅ Send all orders.`
-        : '📷 Got a photo for this order? Send it here - optional, the shop will see it.') +
-      '\nNothing is sent until you confirm.'
-  )
-  await sendInteractiveButtons(from, 'Send these orders to the shops?', [
-    { id: 'osend', title: '✅ Send all orders' },
-    { id: 'cart_edit', title: '🛒 Edit quantities' },
-  ])
-}
-
-async function handleClearCart(from: string, session: ChatSession | null) {
-  session = await loadCartSession(from, session)
-  if (!session || !getCartSummary(session.data).totalItems) {
-    await sendWhatsAppMessage(from, '🛒 Your cart is already empty.')
-    return
-  }
-  const data = clearCart(session.data)
-  await saveSession(from, session.step, data)
-  await sendWhatsAppMessage(from, '🛒 Cart cleared.')
 }
 
 async function publishBusiness(from: string, session: ChatSession, msgId?: string) {
@@ -10241,30 +9980,19 @@ export async function POST(request: Request) {
           }
         }
 
-        // ── 🛒 Cart typed commands ──────────────────────────────────────
-        // Button ids (view_cart, checkout_cart, clear_cart) only fire on a
-        // tap. Typed words must reach the same handlers, or "Check cart"
-        // falls through to search and the person gets a town prompt.
+        // ── 🛒 Cart words ───────────────────────────────────────────────
+        // The cart is retired, but people type "cart" by habit. Answer it
+        // here so the word never turns into a town prompt for "cart".
         const cartText = lower.replace(/[!.?]+$/, '').trim()
-        if (!dataEntryLocked && cartText) {
-          if (
-            /^(?:(?:check|view|open|show|see|display)\s+)?(?:my\s+|the\s+)?(?:shopping\s+)?cart$/.test(cartText) ||
-            /^what(?:'s| is|s)?\s+in\s+(?:my\s+|the\s+)?cart$/.test(cartText)
-          ) {
-            await handleViewCart(from, session)
-            continue
-          }
-          if (/^(?:clear|empty|reset)\s+(?:my\s+|the\s+)?cart$/.test(cartText)) {
-            await handleClearCart(from, session)
-            continue
-          }
-          if (
-            /^(?:check\s?out|checkout\s+(?:my\s+|the\s+)?cart)$/.test(cartText) ||
-            /^send\s+(?:all\s+)?(?:my\s+)?orders?$/.test(cartText)
-          ) {
-            await handleCheckoutCart(from, session)
-            continue
-          }
+        if (
+          !dataEntryLocked &&
+          /^(?:(?:(?:check|view|open|show|see|display|clear|empty|reset)\s+)?(?:my\s+|the\s+)?(?:shopping\s+)?cart|what(?:'s| is|s)?\s+in\s+(?:my\s+|the\s+)?cart)$/.test(cartText)
+        ) {
+          await sendWhatsAppMessage(
+            from,
+            '🛒 The cart is retired. Search the product, open the shop card and tap 💬 *Chat on WhatsApp* - you settle the order with them directly.'
+          )
+          continue
         }
 
         // ── Bot search conversation steps ───────────────────────────────
@@ -10368,14 +10096,6 @@ export async function POST(request: Request) {
             await sendWhatsAppMessage(from, 'Ordering paused. Reply a numbered business, or send a new search.')
             continue
           }
-          // A cart confirm screen also sits on the 'order' step; cart words must
-          // still reach the quantity controls instead of becoming a search.
-          if (/^(?:cart|check cart|view cart|my cart|edit (?:cart|quantities)|change quantit(?:y|ies))$/.test(lower)) {
-            const data = { ...session.data, pendingOrder: undefined }
-            await saveSession(from, 'browse', data)
-            await handleViewCart(from, { phone: from, step: 'browse', data })
-            continue
-          }
           if (lower === 'yes' || lower === 'send' || lower === 'checkout' || lower === 'done') {
             await commitPendingOrder(from, session)
             continue
@@ -10433,16 +10153,15 @@ export async function POST(request: Request) {
             }
             continue
           }
-          // A shop card is open: a bare number picks that product from the
-          // card's price list and adds it to the cart — the same action as the
-          // 🧺 Add to cart button, without the round trip through the catalog.
+          // A shop card is open: a bare number opens that product's photo
+          // card, which carries the shop's 💬 chat button.
           if (session.data.lastScreen === 'detail') {
             const picked = lower.match(/^\s*([1-9])\s*$/)
             const items = session.data.detailItems || []
             if (picked && items.length) {
               const item = items[Number(picked[1]) - 1]
               if (item) {
-                await handleAddToCart(from, session, item.id, msgId)
+                await handleItemPhoto(from, item.id)
               } else {
                 await sendWhatsAppMessage(
                   from,
