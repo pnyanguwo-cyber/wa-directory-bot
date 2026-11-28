@@ -42,6 +42,10 @@ export interface ChatSessionData {
   // Step 'admin_confirm_owner': the owner number just keyed in, read back
   // before the first registration question is asked.
   pendingOwner?: string
+  // Step 'admin_edit': which listing and which field the admin is changing,
+  // so `edit <business> website` can simply ask for the new value.
+  editBizId?: string
+  editField?: string
   // A photo sent before the owner number was known. It is read as soon as the
   // number arrives, so an agent does not have to send it twice.
   pendingAgentMedia?: { id: string; caption?: string; messageId?: string }

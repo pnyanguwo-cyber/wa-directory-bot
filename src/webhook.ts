@@ -69,6 +69,7 @@ import { uploadLogoImage } from '@wa-directory/shared'
 import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
 import { renderSocialReply } from '../lib/social-intent.js'
 import { isSupportRequest } from '../lib/support-intent.js'
+import { replyToWebsiteAsk } from '../lib/owner-website.js'
 import { withPhoneLock } from '../lib/phone-lock.js'
 import { semanticPhotoHint, type SemanticHint } from '../lib/semantic-search.js'
 import {
@@ -91,6 +92,14 @@ import {
 import { aiPatchListing } from '../lib/listing-ai.js'
 import { findBusinessesByName, activateListingForDays, bestNameSimilarity, startTrialForBusiness, type VerifyCandidate } from '@wa-directory/shared'
 import { notifyOwnerLive, ownerDeliveryLine } from '../lib/owner-notify.js'
+import { reachAdmin, adminWindow, formatLeft, WINDOW_MS } from '../lib/admin-reach.js'
+import {
+  recordVerification,
+  markDelivery,
+  undeliveredVerifications,
+  logAdminAction,
+  type UndeliveredRow,
+} from '../lib/verification-log.js'
 import { imageLuminanceFromUrl } from '@wa-directory/shared'
 import { curatedRelatedTerms } from '@wa-directory/shared'
 import { slugify } from '@wa-directory/shared'
@@ -99,7 +108,6 @@ import { validatePhone } from '@wa-directory/shared'
 import { getApprovedCategories, getApprovedAreas, getApprovedAreaNames, matchCategoryAgainst, matchCategoryLearned, findCityLearned, findAreaLearned } from '@wa-directory/shared'
 import { autoRequestUnapprovedFeatures, adminRequestNotice } from '@wa-directory/shared'
 import {
-  sendAdminNotice,
   pendingVerificationButtons,
   reviewRequestButtons,
   submissionNoticeBody,
@@ -387,6 +395,261 @@ setOutboundLogger((to: string, kind: string, body: string) => {
 
 async function sendWhatsAppMessage(to: string, message: string, replyTo?: string) {
   return sendWhatsAppText(to, message, replyTo)
+}
+
+/**
+ * The two links every verified owner should have received. Rebuilt from the
+ * live slug so a renamed listing never leaves a dead link in the trail.
+ */
+async function businessLinkLines(businessId?: string | null): Promise<string[]> {
+  if (!businessId) return []
+  try {
+    const { data } = await getSupabase()
+      .from('businesses')
+      .select('slug, username')
+      .eq('id', businessId)
+      .maybeSingle()
+    const key = String((data as { slug?: string | null; username?: string | null } | null)?.slug ||
+      (data as { username?: string | null } | null)?.username ||
+      businessId)
+    return [`🏢 Profile: ${SITE_URL}/business/${key}`, `🌐 Website: ${SITE_URL}/site/${key}`]
+  } catch {
+    return []
+  }
+}
+
+// ── Admin listing edits ──────────────────────────────────────────────
+// Owners ask for a new website, a fixed description, a corrected town. Until
+// now that meant the portal (or nothing). `edit` lets an admin change the row
+// from WhatsApp with the same fields, and every change is written to the audit
+// log with the admin number that made it.
+const EDIT_ALIASES: Record<string, string> = {
+  website: 'website',
+  site: 'website',
+  url: 'website',
+  link: 'website',
+  bio: 'bio',
+  description: 'bio',
+  about: 'bio',
+  blurb: 'bio',
+  category: 'category',
+  categories: 'category',
+  service: 'category',
+  services: 'category',
+  city: 'city',
+  town: 'city',
+  area: 'areas',
+  areas: 'areas',
+  suburb: 'areas',
+  location: 'areas',
+  price: 'price_range',
+  prices: 'price_range',
+  'price range': 'price_range',
+  phone: 'phone',
+  number: 'phone',
+  whatsapp: 'phone',
+  address: 'address',
+  catalog: 'catalog_link',
+  catalogue: 'catalog_link',
+  items: 'catalog_link',
+  logo: 'logo_url',
+  image: 'logo_url',
+  name: 'name',
+}
+
+const EDIT_LABELS: Record<string, string> = {
+  website: 'Website',
+  bio: 'Description',
+  category: 'Categories',
+  city: 'City',
+  areas: 'Areas',
+  price_range: 'Price range',
+  phone: 'Phone',
+  address: 'Address',
+  catalog_link: 'Catalogue link',
+  logo_url: 'Logo link',
+  name: 'Name',
+}
+
+/** Name or number → one listing, without acting on a fuzzy guess. */
+async function resolveAdminBusiness(
+  target: string
+): Promise<{ biz: VerifyCandidate | null; matches: VerifyCandidate[] }> {
+  const targetDigits = digitsOnly(target)
+  if (targetDigits.length >= 9) {
+    const variants = [targetDigits]
+    if (targetDigits.startsWith('263')) variants.push('0' + targetDigits.slice(3))
+    else if (targetDigits.startsWith('0')) variants.push('263' + targetDigits.slice(1))
+    const { data } = await getSupabase()
+      .from('businesses')
+      .select('id, name, phone, slug, username, city, verified, payment_status, created_at')
+      .in('phone', variants)
+      .limit(1)
+    const hit = ((data || [])[0] as VerifyCandidate) || null
+    if (hit) return { biz: hit, matches: [] }
+  }
+  const matches = (await findBusinessesByName(target)) as VerifyCandidate[]
+  const exact = matches.find(b => bestNameSimilarity(target, b.name) === 1)
+  if (exact) return { biz: exact, matches }
+  const pick = matches[0]
+  if (pick && bestNameSimilarity(target, pick.name) >= 0.82) return { biz: pick, matches }
+  return { biz: null, matches }
+}
+
+/** Apply one field change, write the audit row, and describe what changed. */
+async function applyListingEdit(
+  bizId: string,
+  field: string,
+  rawValue: string,
+  actorPhone: string
+): Promise<{ ok: boolean; message: string }> {
+  const { data } = await getSupabase().from('businesses').select('*').eq('id', bizId).maybeSingle()
+  if (!data) return { ok: false, message: 'That listing no longer exists.' }
+  const biz = data as Record<string, unknown>
+  const value = rawValue.trim()
+  const clear = /^(?:none|clear|remove|-|null)$/i.test(value)
+  const patch: Record<string, unknown> = {}
+  let shown = value
+
+  const normaliseUrl = (raw: string) => (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
+  const looksLikeUrl = (raw: string) => /^https?:\/\/[^\s]+\.[^\s]{2,}$/i.test(raw)
+
+  switch (field) {
+    case 'website': {
+      if (clear) {
+        patch.website = null
+        shown = '—'
+      } else {
+        const url = normaliseUrl(value)
+        if (!looksLikeUrl(url)) {
+          return { ok: false, message: `That doesn't look like a web address: ${value}` }
+        }
+        patch.website = url
+        shown = url
+      }
+      break
+    }
+    case 'bio': {
+      patch.bio = clear ? null : value.slice(0, 1200)
+      shown = clear ? '—' : value.slice(0, 1200)
+      break
+    }
+    case 'category': {
+      if (clear) {
+        return { ok: false, message: 'A listing needs at least one category. Send it as a comma list, e.g. *Plumbing, Building*.' }
+      }
+      const list = [...new Set(value.split(',').map(s => s.trim()).filter(Boolean))].slice(0, 6)
+      patch.category = list
+      shown = list.join(', ')
+      break
+    }
+    case 'city': {
+      patch.city = clear ? '' : value.slice(0, 80)
+      shown = clear ? '—' : value.slice(0, 80)
+      break
+    }
+    case 'areas': {
+      if (clear) return { ok: false, message: 'Send the areas as a comma list, e.g. *Avondale, Borrowdale*.' }
+      const list = [...new Set(value.split(',').map(s => s.trim()).filter(Boolean))].slice(0, 8)
+      patch.areas = list
+      patch.area = list[0]
+      patch.location = [list[0], String(biz.city || ''), 'Zimbabwe'].filter(Boolean).join(', ')
+      shown = list.join(', ')
+      break
+    }
+    case 'price_range': {
+      patch.price_range = clear ? null : value.slice(0, 60)
+      shown = clear ? '—' : value.slice(0, 60)
+      break
+    }
+    case 'phone': {
+      const digits = digitsOnly(value)
+      const normalised = digits.startsWith('0') ? `263${digits.slice(1)}` : digits
+      if (!/^263\d{9}$/.test(normalised)) {
+        return { ok: false, message: 'Send the number in full, e.g. 0771234567 or 263771234567.' }
+      }
+      patch.phone = normalised
+      patch.country_code = '+263'
+      shown = `+${normalised}`
+      break
+    }
+    case 'address': {
+      patch.address = clear ? '' : value.slice(0, 200)
+      shown = clear ? '—' : value.slice(0, 200)
+      break
+    }
+    case 'catalog_link':
+    case 'logo_url': {
+      if (clear) {
+        patch[field] = null
+        shown = '—'
+      } else {
+        const url = normaliseUrl(value)
+        if (!looksLikeUrl(url)) {
+          return { ok: false, message: `That doesn't look like a link: ${value}` }
+        }
+        patch[field] = url
+        shown = url
+      }
+      break
+    }
+    case 'name': {
+      if (value.length < 2) return { ok: false, message: 'A business name needs at least two characters.' }
+      patch.name = value.slice(0, 120)
+      shown = value.slice(0, 120)
+      break
+    }
+    default:
+      return { ok: false, message: 'That field cannot be edited from WhatsApp.' }
+  }
+
+  const { error } = await getSupabase().from('businesses').update(patch).eq('id', bizId)
+  if (error) return { ok: false, message: `Could not save: ${error.message}` }
+
+  const raw = biz[field]
+  const before = (Array.isArray(raw) ? raw.join(', ') : String(raw ?? '')).trim() || '—'
+  const name = String(patch.name || biz.name || '')
+  await logAdminAction({
+    action: 'edit',
+    businessId: bizId,
+    businessName: name,
+    detail: `${EDIT_LABELS[field]}: ${before} → ${shown}`,
+    actorPhone,
+  })
+
+  const links = await businessLinkLines(bizId)
+  return {
+    ok: true,
+    message: [
+      `✅ *${name}* — ${EDIT_LABELS[field].toLowerCase()} updated.`,
+      '',
+      `${before} → ${shown}`,
+      ...(field === 'website' || field === 'logo_url' ? ['', ...links] : []),
+    ].join('\n'),
+  }
+}
+
+/**
+ * Tell the admin line that a verification message never arrived, with the
+ * links, so it can be relayed by hand instead of the owner waiting forever.
+ */
+async function alertUndeliveredVerification(row: UndeliveredRow, reason: string): Promise<void> {
+  try {
+    const links = await businessLinkLines(row.business_id)
+    await reachAdmin(
+      [
+        '⚠️ *Verification message NOT delivered*',
+        '',
+        `${row.business_name} · +${digitsOnly(row.notify_to || row.phone)}`,
+        `Reason: ${reason}`,
+        ...links,
+        '',
+        `Relay it with *verify message ${row.business_name}*, or copy it from Admin → Verifications.`,
+      ].join('\n')
+    )
+  } catch (e) {
+    console.error('[delivery] undelivered alert failed:', e)
+  }
 }
 
 // Payment adapters so the shared listing-pay engine can fire the real EcoCash
@@ -6071,6 +6334,63 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
     return true
   }
 
+  // stay — the 24-hour admin window on demand. Meta only accepts a free-form
+  // message (and the owner alerts are free-form) for 24h after the admin last
+  // messaged the bot, so after a quiet day new-listing alerts silently stop.
+  // Sending this command IS the refresh: it is an inbound message, so it
+  // restarts the window, and the reply shows the new countdown either way.
+  const stayCmd = /^(?:stay(?:\s+(?:connected|alive|online|open))?|keep ?alive|window (?:status|timer)|admin (?:stay|window|timer))$/i
+  if (stayCmd.test(lower)) {
+    if (!(await isBotAdmin(from))) {
+      await sendWhatsAppMessage(from, '🔒 This command is for administrators only.')
+      return true
+    }
+    const win = await adminWindow()
+    if (!win.target) {
+      await sendWhatsAppMessage(
+        from,
+        '⚠️ No ADMIN_WHATSAPP is set, so there is no admin line to keep open. Set it on the bot deployment first.'
+      )
+      return true
+    }
+    const now = Date.now()
+    const expiresAt = new Date(now + WINDOW_MS).toISOString()
+    // The inbound before this command: rows can land a moment late (the
+    // transcript insert is fire-and-forget), so anything under two minutes old
+    // is this very message and the one before it is the real previous check.
+    const fresh = win.lastAgeMs != null && win.lastAgeMs < 2 * 60 * 1000
+    const beforeAt = fresh ? win.previousAt : win.lastAt
+    const beforeAge = fresh ? win.previousAgeMs : win.lastAgeMs
+    const gapLine =
+      beforeAt && beforeAge != null
+        ? beforeAge > WINDOW_MS
+          ? `Before this message: ${fmtHarare(beforeAt, true)} · ${formatLeft(beforeAge)} ago — the window had *closed*, so alerts in that gap went out as: ${win.template ? `template *${win.template}*` : '*nowhere* (no WHATSAPP_ADMIN_TEMPLATE set)'}.`
+          : `Before this message: ${fmtHarare(beforeAt, true)} · ${formatLeft(beforeAge)} ago — still open, so alerts were arriving normally.`
+        : 'Before this message: no earlier message from this line on record.'
+
+    await sendWhatsAppMessage(
+      from,
+      [
+        '⏱ *Admin window*',
+        '',
+        `Alerts line: +${win.target}`,
+        'Status: *OPEN* · 24h from this message',
+        `Closes: ${fmtHarare(expiresAt, true)} (Harare)`,
+        '',
+        gapLine,
+        digitsOnly(from) !== win.target
+          ? `_You are on +${digitsOnly(from)}; only +${win.target} keeps the alert line open._`
+          : '',
+        '',
+        'Send *stay* any time for a fresh countdown — every message you send here restarts the 24 hours.',
+        'New listings also show in the portal Chats tab (it chimes), which never expires.',
+      ]
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+    )
+    return true
+  }
+
   if (lower === 'pending') {
     const bus = await listUnverifiedBusinesses(10)
     if (!bus.length) {
@@ -6088,6 +6408,295 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
       'Or skip the list: *verify Diamond tradings* / *trial Diamond tradings* matches by name (typo-friendly).'
     )
     await sendWhatsAppMessage(from, lines.join('\n'))
+    return true
+  }
+
+  // Relay queue: verification messages Meta never delivered. The portal shows
+  // the same rows; this is the WhatsApp-side reminder with the text on tap.
+  if (lower === 'undelivered' || lower === 'not delivered' || lower === 'failed messages') {
+    const rows = await undeliveredVerifications(8)
+    if (!rows.length) {
+      await sendWhatsAppMessage(from, 'No undelivered verification messages. ✅')
+      return true
+    }
+    const lines = ['⚠️ *Undelivered verification messages*', '']
+    rows.forEach((row, i) => {
+      lines.push(
+        `${i + 1}. *${row.business_name}* · +${digitsOnly(row.notify_to || row.phone)} · ${fmtHarare(row.created_at, true)}`
+      )
+      if (row.delivery_error || row.notify_error) lines.push(`   ${row.delivery_error || row.notify_error}`)
+    })
+    lines.push(
+      '',
+      'Send *verify message <name>* for the text plus the links, then forward it by hand.',
+      'Admin → Verifications in the portal has the same list with copy buttons.'
+    )
+    await sendWhatsAppMessage(from, lines.join('\n'))
+    return true
+  }
+
+  // info <name|number> — the whole listing as the portal sees it, so an owner's
+  // "is my website on there?" can be answered (and fixed) without a laptop.
+  const infoCmd = clean.match(/^info\s+([\s\S]+)$/i)
+  if (infoCmd) {
+    const { biz, matches } = await resolveAdminBusiness(infoCmd[1].trim())
+    if (!biz) {
+      await sendWhatsAppMessage(
+        from,
+        matches.length
+          ? ['🤔 Which one?', '', ...matches.slice(0, 5).map((b, i) => `${i + 1}. ${b.name}`), '', 'Reply *info <full name>*.'].join('\n')
+          : `No business close to *${infoCmd[1].trim()}*. Check the spelling, or send *info <phone number>*.`
+      )
+      return true
+    }
+    const { data: full } = await getSupabase().from('businesses').select('*').eq('id', biz.id).maybeSingle()
+    const row = (full || {}) as Record<string, unknown>
+    const list = (v: unknown) => (Array.isArray(v) ? v.filter(Boolean).join(', ') : String(v ?? '').trim())
+    const links = await businessLinkLines(biz.id)
+    await sendWhatsAppMessage(
+      from,
+      [
+        `🔧 *${row.name || biz.name}*`,
+        `Status: ${row.verified ? 'verified ✓' : 'not verified'} · ${row.payment_status || 'unknown'}`,
+        '',
+        `Phone: ${row.phone ? `+${digitsOnly(String(row.phone))}` : '—'}`,
+        `Categories: ${list(row.category) || '—'}`,
+        `City: ${list(row.city) || '—'}`,
+        `Areas: ${list(row.areas) || list(row.area) || '—'}`,
+        `Website: ${String(row.website || '—')}`,
+        `Catalogue: ${String(row.catalog_link || '—')}`,
+        `Logo: ${String(row.logo_url || '—')}`,
+        `Price range: ${String(row.price_range || '—')}`,
+        `Address: ${String(row.address || '—')}`,
+        `Description: ${String(row.bio || '—').slice(0, 300)}`,
+        ...(links.length ? ['', ...links] : []),
+        '',
+        'Change a field: *edit <name> <field>* — website, description, categories, city, areas, price, phone, address, catalogue, logo or name.',
+      ].join('\n')
+    )
+    return true
+  }
+
+  // edit <name> <field>  → asks for the value
+  // edit <name> <field> = <value>  → applies it now
+  const editCmd = clean.match(/^edit\s+([\s\S]+)$/i)
+  if (editCmd) {
+    let rest = editCmd[1].trim()
+    let inlineValue = ''
+    const eq = rest.indexOf(' = ')
+    if (eq > 0) {
+      inlineValue = rest.slice(eq + 3).trim()
+      rest = rest.slice(0, eq).trim()
+    }
+    const words = rest.split(/\s+/)
+    let field = ''
+    for (let n = Math.min(3, words.length - 1); n >= 1; n--) {
+      const candidate = EDIT_ALIASES[words.slice(-n).join(' ').toLowerCase()]
+      if (candidate) {
+        field = candidate
+        rest = words.slice(0, words.length - n).join(' ').trim()
+        break
+      }
+    }
+    if (!field) {
+      await sendWhatsAppMessage(
+        from,
+        [
+          '🔧 *Edit a listing*',
+          '',
+          '*edit <business> <field>* — I will ask for the new value.',
+          '*edit <business> <field> = <value>* — change it in one line.',
+          '',
+          `Fields: ${Object.values(EDIT_LABELS).join(', ')}.`,
+          '',
+          'Example: *edit Diamond tradings website = diamondtradings.co.zw*',
+          'Use *none* as the value to clear a field.',
+        ].join('\n')
+      )
+      return true
+    }
+    if (!rest) {
+      await sendWhatsAppMessage(from, `Which business? Use *edit <business> ${field === 'areas' ? 'areas' : field.replace('_link', '').replace('_url', '')}*`)
+      return true
+    }
+    const { biz, matches } = await resolveAdminBusiness(rest)
+    if (!biz) {
+      await sendWhatsAppMessage(
+        from,
+        matches.length
+          ? ['🤔 Which one?', '', ...matches.slice(0, 5).map((b, i) => `${i + 1}. ${b.name}`), '', 'Reply *edit <full name> <field>*.'].join('\n')
+          : `No business close to *${rest}*. Check the spelling, or use *pending* to see unverified listings.`
+      )
+      return true
+    }
+    if (inlineValue) {
+      const result = await applyListingEdit(biz.id, field, inlineValue, digitsOnly(from))
+      await sendWhatsAppMessage(from, result.message)
+      return true
+    }
+    await saveSession(from, 'admin_edit', { editBizId: biz.id, editField: field } as ChatSessionData)
+    const { data: fullRow } = await getSupabase().from('businesses').select('*').eq('id', biz.id).maybeSingle()
+    const currentRaw = (fullRow as Record<string, unknown> | null)?.[field]
+    const current = (Array.isArray(currentRaw) ? currentRaw.join(', ') : String(currentRaw ?? '')).trim() || '—'
+    await sendWhatsAppMessage(
+      from,
+      [
+        `✏️ *${biz.name}* — ${EDIT_LABELS[field]}`,
+        `Current: ${current}`,
+        '',
+        'Send the new value.',
+        field === 'category' || field === 'areas' ? 'Use commas for more than one: *Plumbing, Building*.' : '',
+        field === 'website' ? 'Send the address, e.g. *makenzoet.co.zw* — https:// is added for you.' : '',
+        field === 'phone' ? 'Send it in full, e.g. *0771234567*.' : '',
+        '',
+        'Send *cancel* to stop.',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    )
+    return true
+  }
+
+  // verify status <name|number> — the trail the portal shows, on WhatsApp:
+  // who decided, when, and whether the owner's message was accepted by Meta.
+  // verify message <name> prints the exact text that was sent, so it can be
+  // read out when the owner says nothing arrived and the 24h window is shut.
+  const trailCmd = clean.match(/^(?:verify|verification)\s+(status|log|history|message)\s+([\s\S]+)$/i)
+  if (trailCmd) {
+    const mode = trailCmd[1].toLowerCase()
+    const target = trailCmd[2].trim()
+    const targetDigits = digitsOnly(target)
+    let biz: VerifyCandidate | null = null
+
+    if (targetDigits.length >= 9) {
+      const variants = [targetDigits]
+      if (targetDigits.startsWith('263')) variants.push('0' + targetDigits.slice(3))
+      else if (targetDigits.startsWith('0')) variants.push('263' + targetDigits.slice(1))
+      const { data } = await getSupabase()
+        .from('businesses')
+        .select('id, name, phone, verified, payment_status, slug, username')
+        .in('phone', variants)
+        .limit(1)
+      biz = ((data || [])[0] as VerifyCandidate) || null
+    }
+    if (!biz) {
+      const matches = await findBusinessesByName(target)
+      if (!matches.length) {
+        await sendWhatsAppMessage(
+          from,
+          `No business close to *${target}*. Check the spelling, or use *pending* to see the list.`
+        )
+        return true
+      }
+      const exact = matches.find(b => bestNameSimilarity(target, b.name) === 1)
+      const pick = exact || matches[0]
+      if (!exact && bestNameSimilarity(target, pick.name) < 0.82) {
+        await sendWhatsAppMessage(
+          from,
+          [
+            `🤔 Which one? Reply *verify status <full name>*.`,
+            '',
+            ...matches.slice(0, 5).map((b, i) => `${i + 1}. ${b.name}${b.phone ? ` · +${digitsOnly(b.phone)}` : ''}`),
+          ].join('\n')
+        )
+        return true
+      }
+      biz = pick
+    }
+
+    const { data: trailRows, error: trailErr } = await getSupabase()
+      .from('verification_log')
+      .select('action, actor, actor_phone, notify_channel, notify_ok, notify_to, notify_body, delivery_status, delivery_error, created_at')
+      .eq('business_id', biz.id)
+      .order('created_at', { ascending: false })
+      .limit(1)
+    if (trailErr) {
+      await sendWhatsAppMessage(
+        from,
+        `⚠️ The verification trail is not available yet (${trailErr.message}). It appears in the portal once migration 044 is applied.`
+      )
+      return true
+    }
+
+    const state = biz.verified ? 'verified ✓' : 'not verified'
+    const siteLine = biz.slug ? `🌐 ${SITE_URL}/site/${biz.slug}` : ''
+    const last = (trailRows || [])[0] as
+      | {
+          action: string
+          actor: string
+          actor_phone: string
+          notify_channel: string
+          notify_ok: boolean
+          notify_to: string
+          notify_body: string
+          delivery_status?: string | null
+          delivery_error?: string | null
+          created_at: string
+        }
+      | undefined
+
+    if (!last) {
+      await sendWhatsAppMessage(
+        from,
+        [
+          `🔐 *${biz.name}*`,
+          `${state} · ${biz.payment_status || 'unknown'}`,
+          '',
+          'No decision recorded yet — the trail starts with the first approve, trial or unverify after migration 044.',
+          siteLine,
+        ]
+          .filter(Boolean)
+          .join('\n')
+      )
+      return true
+    }
+
+    // Meta's receipt beats our own send result: it is the difference between
+    // "accepted" and "the owner's phone actually got it".
+    const delivery =
+      last.delivery_status === 'failed'
+        ? `NOT delivered ✗${last.delivery_error ? ` (${last.delivery_error})` : ''}`
+        : last.delivery_status === 'delivered' || last.delivery_status === 'read'
+          ? `${last.delivery_status === 'read' ? 'read' : 'delivered'} ✓`
+          : last.notify_channel === 'none'
+            ? 'no message sent'
+            : last.notify_channel === 'unknown'
+              ? 'delivery not recorded'
+              : last.notify_ok
+                ? 'accepted by Meta ✓ (no receipt yet)'
+                : 'send failed ✗'
+
+    if (mode === 'message') {
+      const sentBody = String(last.notify_body || '').slice(0, 3000).trim()
+      const links = await businessLinkLines(biz.id)
+      const tail = links.length ? `\n\n${links.join('\n')}` : ''
+      await sendWhatsAppMessage(
+        from,
+        sentBody
+          ? `📄 *Last message to ${biz.name}* (${fmtHarare(last.created_at, true)})${tail ? ' + links' : ''}\n\n${sentBody}${tail}`
+          : links.length
+            ? `No message text was stored for *${biz.name}*, but these are the links:\n\n${links.join('\n')}`
+            : `No message text was stored for *${biz.name}* on that decision.`
+      )
+      return true
+    }
+
+    await sendWhatsAppMessage(
+      from,
+      [
+        `🔐 *${biz.name}*`,
+        `${state} · ${biz.payment_status || 'unknown'}`,
+        siteLine,
+        '',
+        `Last decision: *${last.action}* · ${fmtHarare(last.created_at, true)}`,
+        `By: ${last.actor || 'admin'}${last.actor_phone ? ` (+${digitsOnly(last.actor_phone)})` : ''}`,
+        `Owner message: ${delivery}${last.notify_to ? ` → +${digitsOnly(last.notify_to)}` : ''}`,
+        '',
+        `Full text: *verify message ${biz.name}*`,
+      ]
+        .filter(Boolean)
+        .join('\n')
+    )
     return true
   }
 
@@ -6199,7 +6808,12 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         `✅ *${biz.name}* approved - ${TRIAL_PLAN_LABEL} started (until ${until}, ${TRIAL_DAYS} days).`
       )
       if (biz.phone) {
-        const delivery = await notifyOwnerLive(biz)
+        const delivery = await notifyOwnerLive(biz, {
+          action: 'trial_activated',
+          actorPhone: digitsOnly(from),
+          reason: 'Trial started from WhatsApp',
+          trialExpiresAt: trial.trialExpiresAt,
+        })
         await sendWhatsAppMessage(
           digitsOnly(biz.phone),
           [
@@ -6255,7 +6869,12 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
           `✅ *${biz.name}* approved - ${TRIAL_PLAN_LABEL} started (until ${until}, ${TRIAL_DAYS} days).`
         )
         if (biz.phone) {
-          const delivery = await notifyOwnerLive(biz)
+          const delivery = await notifyOwnerLive(biz, {
+            action: 'trial_activated',
+            actorPhone: digitsOnly(from),
+            reason: 'Trial request fulfilled from WhatsApp',
+            trialExpiresAt: trial.trialExpiresAt,
+          })
           await sendWhatsAppMessage(
             digitsOnly(biz.phone),
             [
@@ -6287,19 +6906,54 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         // Always notify the owner — verifying your own listing still deserves
         // the go-live message with all the links (profile, website, portal).
         if (biz.phone) {
-          const delivery = await notifyOwnerLive(biz)
+          const delivery = await notifyOwnerLive(biz, {
+            action: 'approved',
+            actorPhone: digitsOnly(from),
+            reason: `Approved from WhatsApp for ${days || 30} days`,
+            trialExpiresAt: grant.expiresAt || null,
+          })
           const note = ownerDeliveryLine(delivery, biz)
           if (note) await sendWhatsAppMessage(from, note)
         } else {
           await sendWhatsAppMessage(from, ownerDeliveryLine('none', biz))
+          await recordVerification({
+            businessId: biz.id,
+            businessName: biz.name,
+            action: 'approved',
+            actor: 'bot',
+            actorPhone: from,
+            reason: `Approved from WhatsApp for ${days || 30} days`,
+            channel: 'none',
+            error: 'The listing has no phone number to notify.',
+          })
         }
       } else {
         await getSupabase().from('businesses').update({ verified: true }).eq('id', biz.id)
         await sendWhatsAppMessage(from, `✅ *${biz.name}* is now verified (already live).`)
+        await recordVerification({
+          businessId: biz.id,
+          businessName: biz.name,
+          action: 'approved',
+          actor: 'bot',
+          actorPhone: from,
+          reason: 'Verified from WhatsApp (listing was already live)',
+          channel: 'none',
+          error: 'No go-live message was sent; the listing was already live.',
+        })
       }
     } else {
       await getSupabase().from('businesses').update({ verified: false }).eq('id', biz.id)
       await sendWhatsAppMessage(from, `↩️ *${biz.name}* is now unverified.`)
+      await recordVerification({
+        businessId: biz.id,
+        businessName: biz.name,
+        action: 'unverified',
+        actor: 'bot',
+        actorPhone: from,
+        reason: 'Unverified from WhatsApp',
+        channel: 'none',
+        error: 'No message is sent when a listing is unverified.',
+      })
     }
     return true
   }
@@ -9170,11 +9824,8 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
     if (newRequests.length && process.env.ADMIN_WHATSAPP) {
       const notice = adminRequestNotice(bizRow?.name || '', bizRow?.business_id || '', newRequests)
       if (notice) {
-        await sendAdminNotice(
-          process.env.ADMIN_WHATSAPP,
-          notice,
-          reviewRequestButtons(bizRow?.name || '')
-        ).catch(() => {})
+        // Falls back to an approved template when the admin's 24h window is shut.
+        await reachAdmin(notice, reviewRequestButtons(bizRow?.name || ''))
       }
     }
   }
@@ -9222,8 +9873,7 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
   }
 
   if (ADMIN_WHATSAPP) {
-    sendAdminNotice(
-      ADMIN_WHATSAPP,
+    reachAdmin(
       submissionNoticeBody({
         title: result.isYellowPages
           ? '🚨 YELLOW PAGES SUBMISSION: VERIFY FAST'
@@ -9481,14 +10131,27 @@ export async function POST(request: Request) {
 
     // Delivery receipts (sent → delivered → read, or failed with a reason) are
     // the only proof an outbound message reached the phone — Meta accepts a
-    // send even when the recipient never gets it. Log them so a silent failure
-    // is diagnosable instead of invisible.
+    // send even when the recipient never gets it. A failure is written against
+    // the verification row it belongs to and pushed to the admin line, so an
+    // owner who heard nothing is noticed instead of guessed at.
     if (Array.isArray(value?.statuses)) {
       for (const st of value.statuses) {
         const err = st?.errors?.[0]
+        const status = String(st?.status || '')
+        const to = digitsOnly(String(st?.recipient_id || ''))
         console.log(
-          `[delivery] ${st?.id || '?'} -> ${st?.status || '?'}${err ? ` (${err.code}: ${err.title || err.message || ''})` : ''}`
+          `[delivery] ${st?.id || '?'} -> ${status || '?'}${err ? ` (${err.code}: ${err.title || err.message || ''})` : ''}`
         )
+        if (!to) continue
+        if (status === 'failed') {
+          const reason = err
+            ? `${err.code ? `${err.code}: ` : ''}${err.title || err.message || 'not delivered'}`
+            : 'Meta reported the message was not delivered.'
+          const hit = await markDelivery(to, 'failed', reason)
+          if (hit) await alertUndeliveredVerification(hit, reason)
+        } else if (status === 'delivered' || status === 'read') {
+          await markDelivery(to, status)
+        }
       }
       return new Response(JSON.stringify({ status: 'ok' }), { status: 200, headers: { 'content-type': 'application/json' } })
     }
@@ -9628,6 +10291,23 @@ export async function POST(request: Request) {
           continue
         }
 
+        // ── "Can you make me a website" ─────────────────────────────────
+        // Every live listing already has one at /site/<slug>, so the answer is
+        // the link, not "Which town are you in?". A number with no live site
+        // gets the listing pitch (the site comes with a listing), so the word
+        // never opens a town search. Runs before the search flow, and before
+        // the town question it leaves behind. Registration keeps priority:
+        // inside the form a website word may be the answer on screen.
+        if (
+          !fromIsAdmin &&
+          text &&
+          familyOf(session?.step) !== 'register' &&
+          (await replyToWebsiteAsk(from, text))
+        ) {
+          await resetForNewSearch(from, session)
+          continue
+        }
+
         // ── Field agents: register other people's businesses only ──────
         // They are checked before the admin suite: an agent is never an
         // admin, so they get no notices and no other commands.
@@ -9654,6 +10334,26 @@ export async function POST(request: Request) {
           ) {
             if (await handleOwnerNumberEntry(from, text, session)) continue
           }
+          // Step 'admin_edit': *edit <name> <field>* asked for the new value,
+          // so this message is that value — before any command matching, and
+          // before the pending-list number pick.
+          if (session?.step === 'admin_edit' && text) {
+            const editBizId = session.data.editBizId
+            const editField = session.data.editField
+            await saveSession(from, 'idle', { editBizId: undefined, editField: undefined })
+            if (/^(?:cancel|stop|nevermind|never mind)$/i.test(text.trim())) {
+              await sendWhatsAppMessage(from, 'Cancelled — nothing changed.')
+              continue
+            }
+            if (!editBizId || !editField) {
+              await sendWhatsAppMessage(from, 'That edit expired. Start again with *edit <business> <field>*.')
+              continue
+            }
+            const result = await applyListingEdit(editBizId, editField, text, digitsOnly(from))
+            await sendWhatsAppMessage(from, result.message)
+            continue
+          }
+
           // A tapped admin button carries its command in the id, so treat the
           // tap exactly like the typed line it stands for. Only our own admin
           // button ids are routed this way: other taps (menus, bids) must not
@@ -9661,7 +10361,7 @@ export async function POST(request: Request) {
           const menuCommand = adminMenuCommand(action)
           const adminTap =
             menuCommand ||
-            (/^(?:verify|unverify|trial|pending|requests|reqs|approve req|reject req|connect req)\b/i.test(
+            (/^(?:verify|unverify|trial|pending|requests|reqs|approve req|reject req|connect req|edit|info|undelivered)\b/i.test(
               action
             )
               ? action

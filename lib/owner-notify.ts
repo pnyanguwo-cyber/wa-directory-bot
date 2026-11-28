@@ -16,6 +16,8 @@ import {
   SITE_URL,
   digitsOnly,
 } from '@wa-directory/shared'
+import { reachAdmin } from './admin-reach.js'
+import { recordVerification, type VerificationAction } from './verification-log.js'
 
 export interface LiveBusiness {
   id: string
@@ -83,19 +85,61 @@ function liveDetails(biz: LiveBusiness, portalLines: string[], slug: string): st
   ].join('\n')
 }
 
-async function alertAdmin(biz: LiveBusiness, lines: string[]): Promise<void> {
-  const admin = digitsOnly(process.env.ADMIN_WHATSAPP || '')
-  if (!admin) return
-  try {
-    await sendWhatsAppMessage(admin, lines.join('\n'))
-  } catch (err) {
-    console.error('[owner-notify] admin alert failed:', err)
-  }
+/**
+ * Write the decision into the trail, once per go-live message. This is the
+ * bot's half of "who approved this, and did the owner actually get the
+ * message?" — the dashboard writes the other half.
+ */
+async function recordOutcome(
+  biz: LiveBusiness,
+  opts: NotifyOptions,
+  channel: 'text' | 'template' | 'none',
+  body: string,
+  error = ''
+): Promise<void> {
+  if (!opts.action) return
+  await recordVerification({
+    businessId: biz.id,
+    businessName: biz.name,
+    phone: biz.phone,
+    action: opts.action,
+    actor: 'bot',
+    actorPhone: opts.actorPhone || '',
+    reason: opts.reason || '',
+    channel,
+    ok: channel === 'text' || channel === 'template',
+    to: biz.phone,
+    body,
+    error,
+    trialExpiresAt: opts.trialExpiresAt || null,
+  })
 }
 
-export async function notifyOwnerLive(biz: LiveBusiness): Promise<OwnerNotifyResult> {
+async function alertAdmin(_biz: LiveBusiness, lines: string[]): Promise<void> {
+  // reachAdmin retries through an approved template when the admin's own 24h
+  // window is closed, so a go-live that could not reach the owner still gets
+  // reported instead of vanishing.
+  await reachAdmin(lines.join('\n'))
+}
+
+export interface NotifyOptions {
+  /** Record a verification decision row. Omit for a plain resend. */
+  action?: VerificationAction
+  /** The admin who made the decision (WhatsApp number). */
+  actorPhone?: string | null
+  reason?: string | null
+  trialExpiresAt?: string | null
+}
+
+export async function notifyOwnerLive(
+  biz: LiveBusiness,
+  opts: NotifyOptions = {}
+): Promise<OwnerNotifyResult> {
   const to = digitsOnly(biz.phone || '')
-  if (!to || to.length < 10) return 'none'
+  if (!to || to.length < 10) {
+    await recordOutcome(biz, opts, 'none', '', 'No usable phone number on file.')
+    return 'none'
+  }
 
   const slug = biz.slug || biz.id
   const portalLines = await portalAccessLines(biz)
@@ -104,7 +148,10 @@ export async function notifyOwnerLive(biz: LiveBusiness): Promise<OwnerNotifyRes
   // Free-form first: it carries every link and works whenever the owner has
   // messaged in the last 24h. Digits-only `to` — a '+' is rejected by Meta.
   const sent = await sendWhatsAppMessage(to, details)
-  if (sent) return 'text'
+  if (sent) {
+    await recordOutcome(biz, opts, 'text', details)
+    return 'text'
+  }
 
   // Outside the 24h window only an approved template is allowed through.
   const templateName = process.env.WHATSAPP_TEMPLATE_APPROVED || 'you_are_live'
@@ -120,8 +167,17 @@ export async function notifyOwnerLive(biz: LiveBusiness): Promise<OwnerNotifyRes
   if (templateOk) {
     // The template is short and has no portal links. Once the owner replies,
     // the window opens and `welcome <name>` can deliver the full card.
+    await recordOutcome(biz, opts, 'template', details)
     return 'template'
   }
+
+  await recordOutcome(
+    biz,
+    opts,
+    'text',
+    details,
+    'Free-form text was refused (24h window closed) and the approved template did not send.'
+  )
 
   await alertAdmin(biz, [
     `⚠️ Go-live message could not reach *${biz.name}* (+${to}).`,

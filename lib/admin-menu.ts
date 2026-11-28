@@ -15,8 +15,13 @@ export const ADMIN_MENU_ROWS: InteractiveRow[] = [
   { id: 'adm_agents', title: '👥 Agents', description: 'Add or remove field agents' },
   { id: 'adm_listings', title: '🆕 Newest listings', description: 'The last 10 businesses' },
   { id: 'adm_stats', title: '📊 Weekly stats', description: 'Registrations, searches and needs' },
-  { id: 'adm_digest', title: '🧾 Digest', description: "Everything since your last check-in" },
-  { id: 'adm_emergency', title: '🆘 Emergency list', description: 'Saved emergency contacts' },
+  // WhatsApp lists cap at 10 rows. Edit and Not delivered earn their slots
+  // because they are the two owner-facing jobs that used to need the portal;
+  // `digest`/`emergency list` still work when typed.
+  { id: 'adm_edit', title: '✏️ Edit a listing', description: 'Website, description, town, contact' },
+  { id: 'adm_undelivered', title: '⚠️ Not delivered', description: 'Verification messages to relay' },
+  { id: 'adm_stats', title: '📊 Weekly stats', description: 'Registrations, searches and needs' },
+  { id: 'adm_stay', title: '⏱ Stay connected', description: '24h admin window + time left' },
 ]
 
 const COMMANDS: Record<string, string> = {
@@ -27,8 +32,9 @@ const COMMANDS: Record<string, string> = {
   adm_agents: 'agents',
   adm_listings: 'listings',
   adm_stats: 'stats',
-  adm_digest: 'digest',
-  adm_emergency: 'emergency list',
+  adm_edit: 'edit',
+  adm_undelivered: 'undelivered',
+  adm_stay: 'stay',
 }
 
 /** Map a menu tap id to the command it stands for (null when it is not ours). */
@@ -45,6 +51,7 @@ export function adminMenuBody(agentCount: number): string {
       ? `👥 ${agentCount} field agent${agentCount === 1 ? '' : 's'} can add businesses for owners.`
       : 'No field agents yet. Tap *Agents* to add one.',
     '',
+    'Owner asked for a change: *edit <business> <field> = <value>* — website, description, categories, city, areas, price, phone, address, catalogue, logo or name.',
     'Held customer: *reply <number> your message* · *release <number>*',
   ].join('\n')
 }
