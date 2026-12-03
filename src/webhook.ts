@@ -68,6 +68,7 @@ import { createListing } from '@wa-directory/shared'
 import { uploadLogoImage } from '@wa-directory/shared'
 import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
 import { renderSocialReply } from '../lib/social-intent.js'
+import { classifyOffTopic, renderOffTopicReply } from '../lib/off-topic.js'
 import { isSupportRequest } from '../lib/support-intent.js'
 import { replyToWebsiteAsk } from '../lib/owner-website.js'
 import { withPhoneLock } from '../lib/phone-lock.js'
@@ -7192,7 +7193,7 @@ async function handleAction(from: string, session: ChatSession | null, action: s
   if (action.startsWith('sug_')) {
     const current = await getSession(from)
     const pick = (current?.data.suggestions || []).find(s => s.id === action)
-    if (pick) await dispatchSearch(from, pick.term)
+    if (pick) await dispatchSearch(from, pick.term, { trusted: true })
     else await sendWhatsAppMessage(from, 'That suggestion has expired - send your search again.')
     return
   }
@@ -7564,7 +7565,7 @@ async function handleAction(from: string, session: ChatSession | null, action: s
     const relTerm = decodeURIComponent(relSearch[1])
     const relCity = session?.data.lastCity && session.data.lastCity !== 'Near you' ? session.data.lastCity : ''
     await clearSession(from)
-    await dispatchSearch(from, [relTerm, relCity].filter(Boolean).join(' '))
+    await dispatchSearch(from, [relTerm, relCity].filter(Boolean).join(' '), { trusted: true })
     return
   }
 
@@ -7690,7 +7691,7 @@ async function handleAction(from: string, session: ChatSession | null, action: s
         )
       }
       await clearSession(from)
-      await dispatchSearch(from, ask.word, { goalAskDone: true })
+      await dispatchSearch(from, ask.word, { goalAskDone: true, trusted: true })
       if (keptPaused) await stashPaused(from, keptPaused)
       return
     }
@@ -8425,15 +8426,40 @@ async function runSearchAndReply(
   recordBotEvents(results.map(r => r.biz)).catch(() => {})
 }
 
+/**
+ * Answers casual or dictated messages instead of searching them. Returns true
+ * when it replied, so every caller can simply skip its search.
+ */
+async function replyOffTopic(from: string, text: string, replyTo?: string): Promise<boolean> {
+  const kind = classifyOffTopic(text)
+  if (!kind) return false
+  // The question stays in the chat transcript (the inbound row is already
+  // there) and the nudge is logged as the outbound reply it is; nothing is
+  // added to bot_searches, and admins get no "Buyer searching" alert.
+  await sendWhatsAppMessage(from, renderOffTopicReply(kind).body, replyTo)
+  return true
+}
+
 async function dispatchSearch(
   from: string,
   text: string,
-  opts?: { origin?: { lat: number; lng: number } | null; replyTo?: string; goalAskDone?: boolean }
-) {    const p: ParsedQuery = { ...parseQuery(text), origin: opts?.origin ?? null }
-    // Demand radar: every user query lands in bot_searches, even the ones
-    // that never find supply — that's the admin digest's radar section.
-    logBotSearch(from, p.term || (p.city ? '(town only)' : '(blank)'), p.city).catch(() => {})
-    pingAdminsSearch(p.term || (p.city ? '(town only)' : '(blank)'), p.city, from).catch(() => {})
+  opts?: {
+    origin?: { lat: number; lng: number } | null
+    replyTo?: string
+    goalAskDone?: boolean
+    /** A term the bot itself offered (button, related word): never chatter. */
+    trusted?: boolean
+  }
+) {
+  // Casual, dictated or stray messages are answers, not queries: replying
+  // politely keeps them out of bot_searches and off the admin radar.
+  if (!opts?.trusted && (await replyOffTopic(from, text, opts?.replyTo))) return
+
+  const p: ParsedQuery = { ...parseQuery(text), origin: opts?.origin ?? null }
+  // Demand radar: every user query lands in bot_searches, even the ones
+  // that never find supply — that's the admin digest's radar section.
+  logBotSearch(from, p.term || (p.city ? '(town only)' : '(blank)'), p.city).catch(() => {})
+  pingAdminsSearch(p.term || (p.city ? '(town only)' : '(blank)'), p.city, from).catch(() => {})
 
   // Bare name search with no town: when exactly one verified business is
   // named by the query, show its contact details right away (nationwide)
@@ -10751,6 +10777,9 @@ export async function POST(request: Request) {
             await startFreshSearchPrompt(from)
             continue
           }
+          // "I love you" is not a town, and it must not become the term the
+          // bot keeps asking about.
+          if (await replyOffTopic(from, text)) continue
           const p = parseQuery(text)
           if (p.nationwide || p.city) {
             const pendingTerm = session.data.pending_search_term || ''
@@ -10790,6 +10819,7 @@ export async function POST(request: Request) {
             await startFreshSearchPrompt(from)
             continue
           }
+          if (await replyOffTopic(from, text)) continue
           const p = parseQuery(text)
           const pendingCity = session.data.pending_city || ''
           if (p.term) {
