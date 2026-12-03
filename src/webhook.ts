@@ -3284,6 +3284,40 @@ async function sendSemanticPhotoResults(
   return true
 }
 
+/**
+ * Voice notes are logged the moment they arrive ("wa-media:<id>\n[voice note]")
+ * but the speech-to-text only runs a moment later. Append the words to that
+ * same row so the admin chat shows what was actually said.
+ */
+async function recordVoiceTranscript(from: string, mediaId: string, transcript: string) {
+  const said = (transcript || '').replace(/\s+/g, ' ').trim()
+  if (!from || !mediaId || !said) return
+  try {
+    const sb = getSupabase()
+    // The inbound insert is fire-and-forget, so the row can trail this call.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { data } = await sb
+        .from('bot_messages')
+        .select('id, body')
+        .eq('phone', from)
+        .eq('dir', 'in')
+        .like('body', `%wa-media:${mediaId}%`)
+        .order('created_at', { ascending: false })
+        .limit(1)
+      const row = data?.[0]
+      if (row) {
+        if (typeof row.body === 'string' && row.body.includes('\nTranscript:')) return
+        const body = `${row.body}\nTranscript: ${said.slice(0, 1200)}`.slice(0, 3500)
+        await sb.from('bot_messages').update({ body }).eq('id', row.id)
+        return
+      }
+      await sleep(300)
+    }
+  } catch {
+    // best-effort: the transcript must never delay the reply
+  }
+}
+
 async function handleBotMedia(
   from: string,
   session: ChatSession | null,
@@ -3369,6 +3403,10 @@ async function handleBotMedia(
   void markRead(mediaMsgId, true).catch(() => {})
   const media = await fetchWhatsAppMedia(mediaId)
   const sense = media ? await perceiveMedia(kind, media.buffer, media.mime, caption) : null
+  // Park what was said on the inbound voice-note row for the admin chat.
+  if (kind === 'audio' && mediaId && sense?.transcript) {
+    recordVoiceTranscript(from, mediaId, sense.transcript).catch(() => {})
+  }
 
   if (!sense || !sense.term) {
     if (session?.step === 'list_form' && kind === 'image') {
