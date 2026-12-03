@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
-    "@wa-directory/shared": "github:pnyanguwo-cyber/wa-directory-shared#6631b8332703796d599c043fec2cac52113452a4"
+    "@wa-directory/shared": "github:pnyanguwo-cyber/wa-directory-shared#0b708b7ca8c6f4f7954badd916570bedabeb00f7"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
@@ -32,6 +32,7 @@
     "github:pnyanguwo-cyber/wa-directory-shared#d9b0bad0a169024e31215810e00877d6ada65347": true,
     "github:pnyanguwo-cyber/wa-directory-shared#69d1a9643b2ccf6e22de7786426c7563aa60772d": true,
     "github:pnyanguwo-cyber/wa-directory-shared#d1f8688d2d7a9aafabc2d9b6701501334b085dd1": true,
-    "github:pnyanguwo-cyber/wa-directory-shared#6631b8332703796d599c043fec2cac52113452a4": true
+    "github:pnyanguwo-cyber/wa-directory-shared#6631b8332703796d599c043fec2cac52113452a4": true,
+    "github:pnyanguwo-cyber/wa-directory-shared#0b708b7ca8c6f4f7954badd916570bedabeb00f7": true
   }
 }

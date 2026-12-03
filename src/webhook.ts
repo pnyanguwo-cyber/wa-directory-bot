@@ -100,6 +100,7 @@ import {
   logAdminAction,
   type UndeliveredRow,
 } from '../lib/verification-log.js'
+import { markMessageDelivery } from '../lib/delivery-ticks.js'
 import { imageLuminanceFromUrl } from '@wa-directory/shared'
 import { curatedRelatedTerms } from '@wa-directory/shared'
 import { slugify } from '@wa-directory/shared'
@@ -389,8 +390,10 @@ function logOut(to: string, kind: string, body: string) {
   logBotMessage(to, 'out', kind, body).catch(() => {})
 }
 
-setOutboundLogger((to: string, kind: string, body: string) => {
-  logBotMessage(to, 'out', kind, body).catch(() => {})
+setOutboundLogger((to, kind, body, delivery) => {
+  // The shared send passes Meta's wamid back, so the transcript row carries
+  // the id delivery receipts quote and the admin chat can tick that message.
+  logBotMessage(to, 'out', kind, body, delivery).catch(() => {})
 })
 
 async function sendWhatsAppMessage(to: string, message: string, replyTo?: string) {
@@ -10143,6 +10146,9 @@ export async function POST(request: Request) {
           `[delivery] ${st?.id || '?'} -> ${status || '?'}${err ? ` (${err.code}: ${err.title || err.message || ''})` : ''}`
         )
         if (!to) continue
+        // Per-message ticks in the admin chat: the receipt quotes the wamid
+        // the send returned, so only that transcript row changes.
+        await markMessageDelivery(String(st?.id || ''), status, to)
         if (status === 'failed') {
           const reason = err
             ? `${err.code ? `${err.code}: ` : ''}${err.title || err.message || 'not delivered'}`
