@@ -5234,6 +5234,69 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
     return true
   }
 
+  // Everything an admin can type, grouped the way the work arrives. Written
+  // out rather than generated, so each line says what the command is for.
+  if (/^(?:commands|command list|all commands|admin commands)$/.test(lower)) {
+    await sendWhatsAppMessage(
+      from,
+      [
+        '📖 *All admin commands*',
+        '',
+        '*Menu*',
+        '*admin* - button menu',
+        '*commands* - this list',
+        '',
+        '*Listings & verification*',
+        '*pending* - review new submissions',
+        '*listings* - the 10 newest businesses',
+        '*info <business>* - the full record',
+        '*edit <business> <field> = <value>* - change a listing',
+        '*verify <business>* · *unverify <business>*',
+        '*trial <business>* - start a trial',
+        '*verify status|log|message <business>* - what was sent, to whom',
+        '*welcome <business>* - resend the links',
+        '*setphone <business> <number>* - change the owner number',
+        '*add business* - register for an owner',
+        '*undelivered* - verification messages to relay',
+        '',
+        '*Owners & buyers*',
+        '*reset <number> [confirm]* - wipe bot-side chat history',
+        '*hold <number>* · *release <number>* - take over / hand back a chat',
+        '*reply <number> <message>* - answer as a person',
+        '*optin <number>* · *optout <number>* - follow-ups',
+        '',
+        '*Needs, requests & categories*',
+        '*needs [today|yesterday|21-10-2026]* - recent needs',
+        '*quotes RQ-xxxx* · *reopen RQ-xxxx* · *close RQ-xxxx*',
+        '*post RQ-xxxx* - channel post text',
+        '*requests* - category requests',
+        '*approve req <n>* · *reject req <n>* · *rewrite req <n> <name>*',
+        '*connect req <n> to <category>*',
+        '*categories* - tree, links and connections',
+        '*connect <child> to <parent>* - treat two categories as one',
+        '',
+        '*People & money*',
+        '*subscribers [active|expired|pending|expiring]*',
+        '*contacts [all|businesses|people]*',
+        '*csv businesses|people|chats* - CSV export',
+        '*admins* · *admin add|del <number>*',
+        '*agents* · *add agent <number>* · *remove agent <number>*',
+        '',
+        '*Settings & tools*',
+        '*digest [today|yesterday|21-10-2026]* - full report',
+        '*stats* - weekly numbers',
+        '*switch [on|off|price $5]* - priority suppliers',
+        '*channel [status|set <url>|clear]*',
+        '*cast <message>* · *casts* · *cast cancel <id>*',
+        '*emergency [near <city>|add ...|del ...]*',
+        '*test alert <number>* - order template check',
+        '',
+        'Buyer and owner commands: send *help*.',
+      ].join('\n')
+    )
+    return true
+  }
+
   // ── Field agents (admin-only) ────────────────────────────────────────
   if (lower === 'agents' || lower === 'agent list') {
     const agents = await agentNumbers()
