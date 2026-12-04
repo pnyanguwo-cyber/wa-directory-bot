@@ -344,10 +344,20 @@ async function helpText(from?: string): Promise<string> {
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
   if (from && (await isBotAdmin(from))) {
-    return `${rendered}\n\n🛠️ *Admin:* send *admin* for the button menu.`
-  }
-  if (from) {
-    return `${rendered}\n\n💬 *Need a person?* Send *I need help* and an admin will join this chat.`
+    const agents = await agentNumbers()
+    const agentLine =
+      agents.length > 0
+        ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add businesses for owners - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
+        : ''
+    return (
+      `${rendered}\n\n🛠️ *Admin - command menu* (each command below works as typed too):\n\n` +
+      ADMIN_MENU_ROWS.map(
+        r =>
+          `${r.title} - ${r.description}`
+      ).join('\n') +
+      agentLine +
+      `\n\nOr tap a command: send *admin*.`
+    )
   }
   return rendered
 }
@@ -1353,10 +1363,12 @@ async function startFreshSearchPrompt(from: string) {
   )
 }
 
-// Main menu: search is NOT a menu row — typing is searching, so the menu
-// only carries account features. Titles cap at 24 chars, descriptions at 72
-// (WhatsApp limits); each row explains what it does.
-const MENU_ROWS = [
+  // Main menu: search is NOT a menu row — typing is searching, so the menu
+  // only carries account features. Titles cap at 24 chars, descriptions at 72
+  // (WhatsApp limits); each row explains what it does.
+  // Admin numbers get the full button menu of admin commands on "menu" too,
+  // so they can act without remembering typed syntax.
+  const MENU_ROWS = [
   { id: 'menu_needs', title: '🛒 Post a need', description: 'Write what you need — suppliers find you' },
   { id: 'menu_order', title: '🧺 Order items', description: 'Type your shopping list — sent shop by shop' },
   { id: 'menu_register', title: '✎ Register business', description: 'List your business — quick questions, no plan choice' },
@@ -1699,6 +1711,26 @@ async function handleIntentPivot(
       break
     }
     case 'menu':
+      if (await isBotAdmin(from)) {
+        const agents = await agentNumbers()
+        const agentLine =
+          agents.length > 0
+            ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add businesses for owners - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
+            : ''
+        await say(`${ack}${ack ? '\n' : ''}Admin command menu - choose what you'd like to do 👇`)
+        await sendWhatsAppMessage(
+          from,
+          [
+            '🛠️ *Admin command menu* (each command below also works as typed):\n\n',
+            ...ADMIN_MENU_ROWS.map(
+              r => `${r.title} - ${r.description}`
+            ),
+            agentLine,
+            '\nOr tap a command: send *admin*.',
+          ].join('\n')
+        )
+        break
+      }
       await say(`${ack}${ack ? '\n' : ''}Open the list below and choose what you'd like to do 👇`)
       await sendMainMenu(from)
       break
