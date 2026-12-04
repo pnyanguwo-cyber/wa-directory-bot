@@ -11,6 +11,7 @@
  */
 import {
   getSupabase,
+  getBotSetting,
   sendWhatsAppMessage,
   sendWhatsAppTemplate,
   SITE_URL,
@@ -68,7 +69,34 @@ async function portalAccessLines(biz: {
   }
 }
 
-function liveDetails(biz: LiveBusiness, portalLines: string[], slug: string): string {
+// The channel is where live buyer needs are posted, so a freshly approved
+// shop is exactly who should be told about it. Approvals run from WhatsApp
+// used to skip the invite entirely, while only the registration flow sent it.
+const DEFAULT_CHANNEL_LINK = 'https://whatsapp.com/channel/0029Vb90F2B60eBcE52vnk1S'
+
+async function channelInviteLines(): Promise<string[]> {
+  let link = ''
+  try {
+    link = (await getBotSetting('channel_link')).trim()
+  } catch {
+    // Settings unavailable — fall through to env, then the known channel.
+  }
+  if (!link) link = (process.env.CHANNEL_LINK || '').trim()
+  if (!link) link = DEFAULT_CHANNEL_LINK
+  return [
+    '',
+    '📣 *Free buyer leads*',
+    'Join our WhatsApp channel for live buyer needs like "50 bags cement Harare":',
+    link,
+  ]
+}
+
+function liveDetails(
+  biz: LiveBusiness,
+  portalLines: string[],
+  slug: string,
+  channelLines: string[]
+): string {
   return [
     '🎉 *You are live on WA Directory!*',
     '',
@@ -80,6 +108,7 @@ function liveDetails(biz: LiveBusiness, portalLines: string[], slug: string): st
     '',
     '*How to add products to your online shop*',
     '📸 Send a product photo, then reply or caption it with *name and price* (e.g. *bread $2*) - it lands on your website shop shelf.',
+    ...channelLines,
     '',
     'Reply *help* anytime.',
   ].join('\n')
@@ -143,7 +172,8 @@ export async function notifyOwnerLive(
 
   const slug = biz.slug || biz.id
   const portalLines = await portalAccessLines(biz)
-  const details = liveDetails(biz, portalLines, slug)
+  const channelLines = await channelInviteLines()
+  const details = liveDetails(biz, portalLines, slug, channelLines)
 
   // Free-form first: it carries every link and works whenever the owner has
   // messaged in the last 24h. Digits-only `to` — a '+' is rejected by Meta.
