@@ -21,9 +21,9 @@ export const ADMIN_MENU_ROWS: InteractiveRow[] = [
   { id: 'adm_stats', title: '📊 Weekly stats', description: 'Registrations, searches and needs' },
   { id: 'adm_edit', title: '✏️ Edit a listing', description: 'Website, description, town, contact' },
   { id: 'adm_undelivered', title: '⚠️ Not delivered', description: 'Verification messages to relay' },
-  // Runs the order template to the admin who tapped it, so the alert a shop
-  // receives can be checked in one tap without waiting for an order.
-  { id: 'adm_testalert', title: '🧪 Test order alert', description: 'Send the order template to me' },
+  // Picks a number first, so different handsets can be tested without typing
+  // the command by hand. Its prompt state lives in the admin trigger flow.
+  { id: 'adm_testalert', title: '🧪 Test order alert', description: 'Pick a number to send to' },
 ]
 
 const COMMANDS: Record<string, string> = {
@@ -43,6 +43,8 @@ const COMMANDS: Record<string, string> = {
 export function adminMenuCommand(input: string): string | null {
   return COMMANDS[(input || '').trim()] || null
 }
+
+export type AdminTestPromptStep = 'choose_test_number' | 'testalert'
 
 export function adminMenuBody(agentCount: number): string {
   return [

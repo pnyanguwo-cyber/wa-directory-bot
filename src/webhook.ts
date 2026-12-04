@@ -10774,9 +10774,11 @@ export async function POST(request: Request) {
           // button ids are routed this way: other taps (menus, bids) must not
           // collide with commands like "reset" or "hold".
           const menuCommand = adminMenuCommand(action)
-          // The test send needs the tapper's own number, which the shared map
-          // (static command strings) cannot know.
-          const menuSelf = action === 'adm_testalert' ? `test alert ${digitsOnly(from)}` : null
+          // Interactive buttons and list replies arrive here once per tap.
+          // Most map back to a typed command; the test alert taps are the rare
+          // case where a tap should prompt first, so the admin can choose any
+          // handset - not just the number Meta reports for this contact.
+          const menuSelf = action === 'adm_testalert' ? 'test alert me' : null
           const adminTap =
             menuCommand ||
             menuSelf ||
@@ -10786,6 +10788,42 @@ export async function POST(request: Request) {
               ? action
               : '')
           if (await handleAdminCommand(from, text || adminTap)) {
+            continue
+          }
+          if (action === 'adm_testalert') {
+            const phone = digitsOnly(from)
+            if (phone.length < 10) {
+              await sendWhatsAppMessage(from, 'Your number is not on file for WhatsApp - send *test alert 0777240444* yourself.')
+              break
+            }
+            await saveSession(from, 'admin_testalert_pick', {
+              pendingNumber: phone,
+            } as ChatSessionData)
+            await sendWhatsAppMessage(
+              from,
+              [
+                '📱 *Test order alert - pick the number*',
+                '',
+                'Reply with the WhatsApp number you want to send the order template to, for example: *0777240444* or *263777240444*.',
+                '',
+                'Type *cancel* to stop. This does not create an order - it only fires the template.',
+              ].join('\n')
+            )
+            continue
+          }
+          // The test alert prompt saves the tapper's number, then waits for
+          // the destination. A cancel word stops it; anything else is forwarded
+          // to the existing `test alert <number>` handler, which validates the
+          // number and sends - so the prompt reply reuses the same send logic.
+          if (session?.step === 'admin_testalert_pick') {
+            const cancel = text.trim().match(/^[ \t]*(cancel|ok|sure|yes|no|stop)\b/i)
+            if (cancel) {
+              await resetForNewSearch(from, session)
+              await sendWhatsAppMessage(from, 'Test order alert cancelled - no template was sent.')
+              continue
+            }
+            await resetForNewSearch(from, session)
+            await handleAdminCommand(from, 'test alert ' + text.trim())
             continue
           }
           // A pending/verify list was the last thing on screen, so a bare
