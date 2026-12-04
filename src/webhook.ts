@@ -5487,33 +5487,26 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
       return true
     }
     const attempt = await sendOrderTemplatePreview(target)
-    if (attempt.ok) {
-      await sendWhatsAppMessage(
-        from,
-        [
+    const info = await fetchOrderTemplateInfo(attempt.template || '')
+    const lines = attempt.ok
+      ? [
           '✅ *Order alert accepted*',
           '',
           `Meta accepted the “New order on WA Directory” template for *+${target}* using *${attempt.template}*.`,
           '',
           'It should land on that handset within a few seconds. If it never arrives, check that the number is on WhatsApp and has not blocked this line.',
-        ].join('\n')
-      )
-      return true
-    }
-    await sendWhatsAppMessage(
-      from,
-      [
-        '⚠️ *Order alert refused*',
-        '',
-        `Meta refused every template name tried for *+${target}* (last: *${attempt.template}*).`,
-        attempt.errorTitle || 'No reason returned.',
-        attempt.errorCode ? `Code: ${attempt.errorCode}` : '',
-        '',
-        'Shops get no order alerts until this is fixed. Repair the template in WhatsApp Manager, then run the test again.',
-      ]
-        .filter(Boolean)
-        .join('\n')
-    )
+        ]
+      : [
+          '⚠️ *Order alert refused*',
+          '',
+          `Meta refused every template name tried for *+${target}* (last: *${attempt.template}*).`,
+          attempt.errorTitle || 'No reason returned.',
+          attempt.errorCode ? `Code: ${attempt.errorCode}` : '',
+          '',
+          'Shops get no order alerts until this is fixed. Repair the template in WhatsApp Manager, then run the test again.',
+        ].filter(Boolean)
+    lines.push(...renderOrderTemplateInfo(info))
+    await sendWhatsAppMessage(from, lines.join('\n'))
     return true
   }
 
@@ -8959,6 +8952,99 @@ async function sendOrderTemplatePreview(to: string): Promise<OrderTemplateAttemp
     }
   }
   return last
+}
+
+interface OrderTemplateInfo {
+  name: string
+  status: string
+  language: string
+  category: string
+  quality: string
+  body: string
+  buttons: string[]
+}
+
+/** The approved template this account actually sends. Overridable, because a
+ * template can be recreated in WhatsApp Manager with a new id. */
+const ORDER_TEMPLATE_ID = process.env.WHATSAPP_TEMPLATE_ORDER_ID || '1872865477398287'
+
+/**
+ * What Meta currently thinks of the order template: approval status, language,
+ * category, quality and the exact body copy (placeholders included). Read-only
+ * and best-effort — a failed lookup must not hide the send result.
+ */
+async function fetchOrderTemplateInfo(preferredName: string): Promise<OrderTemplateInfo | null> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
+  if (!accessToken) return null
+  const wabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || ''
+  const fields = 'name,status,language,category,quality_score,components'
+  const urls = [
+    // The id is the production template, so its status is the one that counts.
+    `${WHATSAPP_GRAPH}/${ORDER_TEMPLATE_ID}?fields=${fields}`,
+    wabaId
+      ? `${WHATSAPP_GRAPH}/${wabaId}/message_templates?name=${encodeURIComponent(preferredName)}&fields=${fields}`
+      : '',
+  ].filter(Boolean)
+
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } })
+      if (!res.ok) continue
+      const json = (await res.json()) as {
+        data?: Record<string, unknown>[]
+        name?: string
+        status?: string
+        language?: string
+        category?: string
+        quality_score?: { score?: string }
+        components?: { type?: string; text?: string; buttons?: { text?: string }[] }[]
+      }
+      const rows = Array.isArray(json.data) ? json.data : [json]
+      const row =
+        rows.find(item => String(item.name || '').toLowerCase() === preferredName.toLowerCase()) || rows[0]
+      if (!row?.name) continue
+      const components = Array.isArray(row.components) ? (row.components as typeof json.components) : []
+      const body = components?.find(c => String(c.type || '').toUpperCase() === 'BODY')?.text || ''
+      const buttons = (components?.find(c => String(c.type || '').toUpperCase() === 'BUTTONS')?.buttons || [])
+        .map(b => String(b.text || ''))
+        .filter(Boolean)
+      return {
+        name: String(row.name),
+        status: String(row.status || 'UNKNOWN'),
+        language: String(row.language || ''),
+        category: String(row.category || ''),
+        quality: String((row.quality_score as { score?: string } | undefined)?.score || ''),
+        body,
+        buttons,
+      }
+    } catch {
+      // Try the next lookup path.
+    }
+  }
+  return null
+}
+
+/** The template's Meta state, appended to the test reply. */
+function renderOrderTemplateInfo(info: OrderTemplateInfo | null): string[] {
+  if (!info) {
+    return ['', '📋 *Template on Meta:* status could not be read right now. The send result above still tells you whether the alert works.']
+  }
+  const icon =
+    info.status === 'APPROVED' ? '✅' : info.status === 'PAUSED' ? '⏸️' : info.status === 'REJECTED' ? '🚫' : '🕒'
+  const quality = info.quality && info.quality !== 'UNKNOWN' ? `quality ${info.quality}` : ''
+  const facts = [info.language, info.category, quality].filter(Boolean).join(' · ')
+  const lines = [
+    '',
+    `📋 *Template on Meta: ${info.name}*`,
+    `${icon} ${info.status}${facts ? ` · ${facts}` : ''}`,
+  ]
+  if (info.body) {
+    lines.push('', 'Body:', info.body.length > 700 ? `${info.body.slice(0, 699)}…` : info.body)
+  }
+  if (info.buttons.length) {
+    lines.push('', `Buttons: ${info.buttons.map(text => `“${text}”`).join(' · ')}`)
+  }
+  return lines
 }
 
 /** Push one committed slice to the supplier. true = DMd or templated,
