@@ -5470,6 +5470,53 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
     return true
   }
 
+  // Fire the supplier order template at any number, so the alert path can be
+  // proven end to end without waiting for a real order. Same names and two
+  // body vars as a live order push.
+  const testAlertMatch = clean.match(/^test[\s-]*(?:the\s+)?(?:order\s+)?(?:alert|template)\s+(.+)$/i)
+  const testAlertBare = /^test[\s-]*(?:the\s+)?(?:order\s+)?(?:alert|template)\s*$/i.test(clean)
+  if (testAlertBare) {
+    await sendWhatsAppMessage(from, 'Usage: *test alert 0777240444* (or 263777240444). The order template is sent to that number; no order is created.')
+    return true
+  }
+  if (testAlertMatch) {
+    let target = digitsOnly(testAlertMatch[1])
+    if (target.startsWith('0')) target = `263${target.slice(1)}`
+    if (target.length < 11) {
+      await sendWhatsAppMessage(from, 'Usage: *test alert 0777240444* (or 263777240444). The order template is sent to that number; no order is created.')
+      return true
+    }
+    const attempt = await sendOrderTemplatePreview(target)
+    if (attempt.ok) {
+      await sendWhatsAppMessage(
+        from,
+        [
+          '✅ *Order alert accepted*',
+          '',
+          `Meta accepted the “New order on WA Directory” template for *+${target}* using *${attempt.template}*.`,
+          '',
+          'It should land on that handset within a few seconds. If it never arrives, check that the number is on WhatsApp and has not blocked this line.',
+        ].join('\n')
+      )
+      return true
+    }
+    await sendWhatsAppMessage(
+      from,
+      [
+        '⚠️ *Order alert refused*',
+        '',
+        `Meta refused every template name tried for *+${target}* (last: *${attempt.template}*).`,
+        attempt.errorTitle || 'No reason returned.',
+        attempt.errorCode ? `Code: ${attempt.errorCode}` : '',
+        '',
+        'Shops get no order alerts until this is fixed. Repair the template in WhatsApp Manager, then run the test again.',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    )
+    return true
+  }
+
   if (lower === 'digest' || lower.startsWith('digest ')) {
     const args = clean.slice(6).trim().split(/\s+/).filter(Boolean)
     // Day view: "digest 21-10-2026" (or today / yesterday) compiles that
@@ -8828,6 +8875,90 @@ function orderPhotoUrls(row: SupplyOrderRow): string[] {
     .filter(t => t.event === 'photo' && typeof t.url === 'string' && t.url)
     .map(t => String(t.url))
     .slice(0, 3)
+}
+
+// ── Order-template test send ──────────────────────────────────────────────
+// The shared helper returns a bare boolean, but a refusal is the interesting
+// case: the admin needs Meta's own words to fix the template. This mirrors
+// the names the real push tries, so a green test means the production path
+// works too.
+const WHATSAPP_GRAPH = 'https://graph.facebook.com/v18.0'
+const ORDER_TEMPLATE_SAMPLE_SHOP = 'ZimBuild Supplies'
+const ORDER_TEMPLATE_SAMPLE_ITEMS = '5x Cement (50kg), 10x River Sand (wheelbarrow)'
+
+interface OrderTemplateAttempt {
+  ok: boolean
+  template: string
+  errorTitle?: string
+  errorCode?: number
+}
+
+async function sendOrderTemplatePreview(to: string): Promise<OrderTemplateAttempt> {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN
+  const names = [
+    ...new Set(
+      [process.env.WHATSAPP_TEMPLATE_ORDER, 'new_order_supplier_alert', '_new_order_supplier_alert'].filter(Boolean) as string[]
+    ),
+  ]
+  if (!phoneNumberId || !accessToken) {
+    return {
+      ok: false,
+      template: names[0] || '',
+      errorTitle: 'WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN is not set on the bot deployment.',
+    }
+  }
+  if (process.env.WHATSAPP_DRY_RUN === '1') {
+    console.log(`[orders][dry-run] test alert to=${to} templates=${names.join(',')}`)
+    return { ok: true, template: names[0] || '' }
+  }
+
+  let last: OrderTemplateAttempt = { ok: false, template: names[0] || '' }
+  for (const template of names) {
+    try {
+      const res = await fetch(`${WHATSAPP_GRAPH}/${phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to,
+          type: 'template',
+          template: {
+            name: template,
+            language: { code: 'en' },
+            components: [
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: ORDER_TEMPLATE_SAMPLE_SHOP },
+                  { type: 'text', text: ORDER_TEMPLATE_SAMPLE_ITEMS },
+                ],
+              },
+            ],
+          },
+        }),
+      })
+      if (res.ok) return { ok: true, template }
+      const raw = await res.text()
+      let errorTitle: string | undefined
+      let errorCode: number | undefined
+      try {
+        const parsed = JSON.parse(raw) as { error?: { code?: number; message?: string } }
+        errorTitle = parsed?.error?.message
+        errorCode = parsed?.error?.code
+      } catch {
+        // Non-JSON refusal: keep a short excerpt instead.
+      }
+      last = { ok: false, template, errorTitle: errorTitle || raw.slice(0, 200), errorCode }
+    } catch (err) {
+      last = {
+        ok: false,
+        template,
+        errorTitle: err instanceof Error ? err.message : 'Network error reaching Meta.',
+      }
+    }
+  }
+  return last
 }
 
 /** Push one committed slice to the supplier. true = DMd or templated,
