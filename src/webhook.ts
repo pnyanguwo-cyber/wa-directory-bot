@@ -10711,8 +10711,12 @@ export async function POST(request: Request) {
           // button ids are routed this way: other taps (menus, bids) must not
           // collide with commands like "reset" or "hold".
           const menuCommand = adminMenuCommand(action)
+          // The test send needs the tapper's own number, which the shared map
+          // (static command strings) cannot know.
+          const menuSelf = action === 'adm_testalert' ? `test alert ${digitsOnly(from)}` : null
           const adminTap =
             menuCommand ||
+            menuSelf ||
             (/^(?:verify|unverify|trial|pending|requests|reqs|approve req|reject req|connect req|edit|info|undelivered)\b/i.test(
               action
             )

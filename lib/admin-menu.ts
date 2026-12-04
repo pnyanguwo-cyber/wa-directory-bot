@@ -7,6 +7,10 @@ import type { InteractiveRow } from '@wa-directory/shared'
 
 export const ADMIN_MENU_BUTTON = 'Admin menu'
 
+// WhatsApp lists cap at 10 rows, so this list stays at ten. Edit, test and
+// Not delivered earn their slots because they are the owner-facing jobs that
+// used to need the portal; `digest`, `emergency list` and `stay` still work
+// when typed.
 export const ADMIN_MENU_ROWS: InteractiveRow[] = [
   { id: 'adm_pending', title: '⏳ Pending listings', description: 'Verify or reject new submissions' },
   { id: 'adm_requests', title: '📨 Category requests', description: 'Approve, reject or connect a request' },
@@ -15,13 +19,11 @@ export const ADMIN_MENU_ROWS: InteractiveRow[] = [
   { id: 'adm_agents', title: '👥 Agents', description: 'Add or remove field agents' },
   { id: 'adm_listings', title: '🆕 Newest listings', description: 'The last 10 businesses' },
   { id: 'adm_stats', title: '📊 Weekly stats', description: 'Registrations, searches and needs' },
-  // WhatsApp lists cap at 10 rows. Edit and Not delivered earn their slots
-  // because they are the two owner-facing jobs that used to need the portal;
-  // `digest`/`emergency list` still work when typed.
   { id: 'adm_edit', title: '✏️ Edit a listing', description: 'Website, description, town, contact' },
   { id: 'adm_undelivered', title: '⚠️ Not delivered', description: 'Verification messages to relay' },
-  { id: 'adm_stats', title: '📊 Weekly stats', description: 'Registrations, searches and needs' },
-  { id: 'adm_stay', title: '⏱ Stay connected', description: '24h admin window + time left' },
+  // Runs the order template to the admin who tapped it, so the alert a shop
+  // receives can be checked in one tap without waiting for an order.
+  { id: 'adm_testalert', title: '🧪 Test order alert', description: 'Send the order template to me' },
 ]
 
 const COMMANDS: Record<string, string> = {
