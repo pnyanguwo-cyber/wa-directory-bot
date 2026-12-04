@@ -7410,6 +7410,14 @@ async function handleAction(from: string, session: ChatSession | null, action: s
     await handleClaimTap(from, session, Number(oclaim[1]))
     return
   }
+  const odecline = action.match(/^odecline_(\d+)$/)
+  if (odecline) {
+    await sendWhatsAppMessage(
+      from,
+      '👍 Noted - the order stays open with other shops. Send *orders* any time to see the current ones.'
+    )
+    return
+  }
   const askContact = action.match(/^ask_contact_(\d+)$/)
   if (askContact) {
     await handleAskContact(from, Number(askContact[1]))
@@ -8887,16 +8895,23 @@ async function pushOrderToSupplier(row: SupplyOrderRow, buyerPhone: string): Pro
     }
   }
   // Outside the 24h window only an approved template can open the chat.
-  // "New order on WA Directory" takes two body vars: the shop name and the
-  // order reference (`ORD-<token>`) it tells them to reply *orders* for.
-  const tpl = process.env.WHATSAPP_TEMPLATE_ORDER
-  if (tpl && !active) {
-    try {
-      await sendWhatsAppTemplate(digits, tpl, [row.biz_name, orderReference(row.token)])
-      await bumpOrderTrace(row.id, { event: 'push-template', at: new Date().toISOString() })
-      return true
-    } catch {
-      // template missing/unapproved — category still listed below
+  // "New order on WA Directory" takes exactly two body vars: the shop name
+  // and the item list ({{2}} is where Meta shows the goods). The env name is
+  // tried first, then the approved template, so a stale env value cannot
+  // leave a supplier with no notification at all.
+  if (!active) {
+    const itemsText =
+      ((row.lines || []) as { name: string; qty: number }[])
+        .map(l => `${l.qty}x ${l.name}`)
+        .join(', ') || orderReference(row.token)
+    const names = [...new Set([process.env.WHATSAPP_TEMPLATE_ORDER, 'new_order_supplier_alert', '_new_order_supplier_alert'].filter(Boolean) as string[])]
+    for (const tpl of names) {
+      const sent = await sendWhatsAppTemplate(digits, tpl, [row.biz_name, itemsText])
+      if (sent) {
+        await bumpOrderTrace(row.id, { event: 'push-template', template: tpl, at: new Date().toISOString() })
+        return true
+      }
+      console.error(`[orders] order template "${tpl}" was refused for order ${row.id}`)
     }
   }
   await bumpOrderTrace(row.id, { event: 'push-skip', reason: 'inactive' })
@@ -8907,6 +8922,49 @@ async function pushOrderToSupplier(row: SupplyOrderRow, buyerPhone: string): Pro
 // so every supplier-facing screen uses this same spelling.
 function orderReference(token: string): string {
   return `ORD-${String(token || '').toUpperCase()}`
+}
+
+/** Turn an approved-template quick-reply label ("I can supply", "Request
+ * contact", "I can't supply") into the tap id the DM buttons already use,
+ * pointed at this shop's newest live order. '' when the label is not one of
+ * ours or the shop has no open order (the caller then treats it as text). */
+async function templateButtonAction(from: string, label: string): Promise<string> {
+  // Meta echoes the button text; ignore curly vs straight apostrophes.
+  const l = label.toLowerCase().replace(/’/g, "'")
+  const kind = l.includes("can't supply") || l.includes('cannot supply') || l.includes('cant supply')
+    ? 'decline'
+    : l.includes('request contact')
+      ? 'ask'
+      : l.includes('can supply')
+        ? 'claim'
+        : ''
+  if (!kind) return ''
+  const digits = digitsOnly(from)
+  const local = digits.startsWith('263') ? `0${digits.slice(3)}` : digits
+  const intl = digits.startsWith('0') ? `263${digits.slice(1)}` : digits
+  const phones = [...new Set([digits, local, intl])].filter(Boolean)
+  try {
+    // Match the shop by the number on its listing (or its wa.me link), in the
+    // local 07… form or the 263… form WhatsApp sends.
+    const { data: shops } = await getSupabase()
+      .from('businesses')
+      .select('id')
+      .or(`phone.in.(${phones.join(',')}),whatsapp_link.ilike.*${digits.slice(-9)}*`)
+    const ids = ((shops || []) as { id: string }[]).map(s => s.id)
+    if (!ids.length) return ''
+    const { data: rows } = await getSupabase()
+      .from('supply_orders')
+      .select('id')
+      .in('biz_id', ids)
+      .in('status', ['open', 'sent'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+    const row = (rows || [])[0] as { id: number } | undefined
+    if (!row) return ''
+    return kind === 'claim' ? `oclaim_${row.id}` : kind === 'ask' ? `ask_contact_${row.id}` : `odecline_${row.id}`
+  } catch {
+    return ''
+  }
 }
 
 async function bumpOrderTrace(id: number, event: Record<string, unknown>) {
@@ -10263,10 +10321,17 @@ export async function POST(request: Request) {
         const lower = text.toLowerCase()
         // Native taps arrive as interactive replies carrying a deterministic id
         // (set by our own list/button payloads). They route beside plain text.
-        const action =
+        let action =
           message.interactive?.button_reply?.id ||
           message.interactive?.list_reply?.id ||
           ''
+        // Approved-template quick replies arrive as `button` messages that
+        // carry only the label. Map the label back to this shop's newest live
+        // order so a tap claims / asks for contact exactly like a DM button.
+        if (!action && message.type === 'button') {
+          const label = String(message.button?.text || message.button?.payload || '').trim()
+          if (label) action = await templateButtonAction(from, label)
+        }
         // Voice notes and photos become intent (search or registration input).
         const mediaKind: MediaKind | null =
           message.type === 'audio' ? 'audio' : message.type === 'image' ? 'image' : null
