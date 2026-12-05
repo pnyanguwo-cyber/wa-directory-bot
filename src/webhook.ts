@@ -2492,16 +2492,36 @@ async function handleListFormText(from: string, session: ChatSession, text: stri
 interface ShelfBiz { id: string; name: string; slug: string | null }
 
 async function findActiveListingsForPhone(phone: string): Promise<ShelfBiz[]> {
+  // Match the phone in every spelling the listing might be stored under: the
+  // agent flow normalises to 263..., but older listings (or a card read) can
+  // carry 077... or +263... . An exact .eq() miss here is what made an
+  // owner's product photo fall through to search.
+  const variants = new Set<string>()
+  const digits = (phone || '').replace(/\D/g, '')
+  if (digits) {
+    variants.add(digits)
+    if (digits.startsWith('263')) variants.add('0' + digits.slice(3))
+    else if (digits.startsWith('0')) variants.add('263' + digits.slice(1))
+    variants.add('+' + (digits.startsWith('263') ? digits : '263' + digits.replace(/^0/, '')))
+  }
+  const list = [...variants].filter(Boolean)
+  if (!list.length) return []
   try {
     const { data } = await getSupabase()
       .from('businesses')
-      .select('id, name, slug, category')
-      .eq('phone', phone)
-      .eq('payment_status', 'active')
+      .select('id, name, slug, category, payment_status, verified')
+      .in('phone', list)
       .order('created_at', { ascending: false })
       .limit(10)
-    const rows = (data as Array<{ id: string; name: string; slug: string | null; category: string[] | null }>) || []
-    return rows.filter(r => !(r.category || []).includes('Personal Contact'))
+    const rows = (data as Array<{ id: string; name: string; slug: string | null; category: string[] | null; payment_status: string | null; verified: boolean | null }>) || []
+    return rows.filter(r => {
+      if ((r.category || []).includes('Personal Contact')) return false
+      // A live OR trial OR verified listing is a live shop for its owner.
+      const status = String(r.payment_status || '').toLowerCase()
+      if (status === 'active' || status === 'trial') return true
+      if (r.verified === true) return true
+      return false
+    })
   } catch {
     return []
   }
@@ -3413,9 +3433,20 @@ async function handleBotMedia(
   }
 
   // Post-activation shelf: a live business owner sending a photo with no flow
-  // in progress is most likely stocking their website shop shelf. Photos are
-  // batched (up to 5), recognised, then priced one item at a time.
-  if (!forceSearch && kind === 'image' && !session) {
+  // in progress (or only an idle/done session) is most likely stocking their
+  // website shop shelf. Photos are batched (up to 5), recognised, then priced
+  // one item at a time.
+  // A live shop owner sending a photo is almost certainly stocking their
+  // shelf. Only skip this when a real flow is mid-flight (registration,
+  // listing form, order, batch) so we never hijack an in-progress task.
+  const flowInProgress =
+    !!session &&
+    (session.step === 'list_form' ||
+      String(session.step || '').startsWith('registration') ||
+      session.step === 'order' ||
+      session.step === 'item_batch' ||
+      session.step === 'item_photo')
+  if (!forceSearch && kind === 'image' && !flowInProgress) {
     const bizList = await findActiveListingsForPhone(from)
     if (bizList.length > 0) {
       await handleShelfBatchImage(from, null, mediaId, caption, mediaMsgId, bizList)
