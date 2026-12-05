@@ -1895,6 +1895,7 @@ const registrationIntake = createRegistrationIntake({
 })
 const handleRegistrationImageResilient = registrationIntake.handleImage
 const sendRegistrationReview = registrationIntake.sendRegistrationReview
+const applyRegistrationExtraction = registrationIntake.applyRegistrationExtraction
 
 // Admins can list a business they do not own. The same registration flow runs
 // on their chat, but the listing phone (and so the portal account) is the
@@ -1921,7 +1922,7 @@ async function showAdminRegistrationChoice(from: string) {
 // option are deliberately skipped.
 async function startImageFirstRegister(
   from: string,
-  opts: { onBehalfOf?: string; asSelf?: boolean } = {}
+  opts: { onBehalfOf?: string; asSelf?: boolean; anotherBusiness?: boolean } = {}
 ) {
   const existing = await getConversationState(from)
   const prior = existing?.state?.startsWith('REGISTRATION_') ? existing.context : undefined
@@ -1937,11 +1938,34 @@ async function startImageFirstRegister(
     await showAdminRegistrationChoice(from)
     return
   }
-  // Agents only ever register someone else's business, so they go straight to
-  // the owner-number step instead of the self/other choice.
+  // Image-first: even for an agent registering someone else's business, ask
+  // for the business card first and read the owner number off it. The agent
+  // never has to type the owner's number unless the card has none.
+  // (Previously this went to promptOwnerNumber, which skipped image extraction.)
   if (!owner && !asSelf && fromAgent) {
-    console.log('[reg] agent with no owner yet -> promptOwnerNumber', from)
-    await promptOwnerNumber(from, true)
+    console.log('[reg] agent with no owner yet -> image-first', from)
+    await clearSession(from)
+    await clearConversationState(from)
+    const saved = await setConversationState(from, 'REGISTRATION_AWAITING_IMAGE', {
+      step: 'choose_material',
+      approvedPlan: 'trial',
+      trialRequested: true,
+      anotherBusiness: true,
+      ...(asSelf ? { regForSelf: true } : {}),
+    })
+    if (!saved) {
+      await sendWhatsAppMessage(from, '⚠️ Something went wrong starting registration. Please send *register* again.')
+      return
+    }
+    await sendInteractiveButtons(
+      from,
+      "🏪 *Let's get this business listed!*\n\n" +
+        'Send the business card, flyer, banner or advert and our AI will read the details (including the owner number), or skip and enter them manually.',
+      [
+        { id: 'reg_upload', title: '📷 Send a picture' },
+        { id: 'reg_skip', title: 'Skip and enter manually' },
+      ]
+    )
     return
   }
 
@@ -1958,6 +1982,7 @@ async function startImageFirstRegister(
         }
       : {}),
     ...(asSelf ? { regForSelf: true } : {}),
+    ...(opts.anotherBusiness ? { anotherBusiness: true } : {}),
   })
   console.log('[reg] setConversationState REGISTRATION_AWAITING_IMAGE saved=', saved, 'owner=', owner, 'from=', from)
   if (!saved) {
@@ -7415,6 +7440,47 @@ async function handleAction(from: string, session: ChatSession | null, action: s
     return
   }
 
+  // Choosing which phone owns the business after an image-first "another
+  // business" registration extracted more than one number.
+  if (action.startsWith('reg_owner_phone_')) {
+    const idx = Number(action.replace('reg_owner_phone_', ''))
+    const conv = await getConversationState(from)
+    const ctx = conv?.context || {}
+    const candidates: string[] = Array.isArray(ctx.candidateOwnerPhones) ? ctx.candidateOwnerPhones : []
+    const chosen = candidates[idx]
+    const fields = ctx.pendingExtractedFields
+    if (!chosen || !fields) {
+      await sendWhatsAppMessage(from, 'That choice has expired - send the picture again.')
+      return
+    }
+    // Duplicate check on the chosen owner number.
+    const existing = await findBusinessesByPhone(chosen)
+    if (existing.length) {
+      await sendWhatsAppMessage(
+        from,
+        [
+          '⚠️ *That number is already listed*',
+          '',
+          ...existing.map((r) => `🏪 *${r.name}* · ${r.business_id}`),
+          '',
+          'Only the owner can add a second listing on the same number.',
+        ].join('\n')
+      )
+      return
+    }
+    const approvedPlan = ctx.approvedPlan
+    const trialRequested = ctx.trialRequested === true || approvedPlan === 'trial'
+    await applyRegistrationExtraction(from, fields, {
+      approvedPlan,
+      trialRequested,
+      source: ctx.pendingSource || 'fast_card',
+      onBehalfOf: chosen,
+      anotherBusiness: true,
+      candidateOwnerPhones: candidates,
+    })
+    return
+  }
+
   // Registration review buttons: Edit reopens the same ready-to-publish card,
   // and Publish from the OCR review submits without a second "proceed" step.
   if (action === 'reg_review_publish' || action === 'reg_edit') {
@@ -8012,19 +8078,9 @@ async function handleAction(from: string, session: ChatSession | null, action: s
         await startImageFirstRegister(from, { asSelf: true })
         return
       }
-      await clearConversationState(from)
-      await saveSession(from, 'admin_add_business', { addingBusiness: true } as ChatSessionData)
-      await sendWhatsAppMessage(
-        from,
-        [
-          '🏬 *Add another business*',
-          '',
-          'Send the WhatsApp number that will *own* this listing (e.g. 0771234567).',
-          'Their number owns the portal and receives cart/order replies; the success message comes to you to forward.',
-          '',
-          'Type *cancel* to stop.',
-        ].join('\n')
-      )
+      // Image-first: ask for the business card first and read the owner number
+      // off it. Typing the number is still possible via "Skip and enter manually".
+      await startImageFirstRegister(from, { anotherBusiness: true })
       return
     }
     // ── Interactive category tree ─────────────────────────────────────

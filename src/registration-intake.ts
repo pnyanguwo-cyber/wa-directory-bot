@@ -20,7 +20,7 @@ import type { PlanType } from '@wa-directory/shared'
 import type { InteractiveButton } from '@wa-directory/shared'
 import { extractBusinessCardFast, hasRequiredCardField, type FastCardFields } from '../lib/card-ocr.js'
 import { registrationField, registrationReviewLines } from '../lib/registration-review.js'
-import { normalizeOwnerPhone } from '../lib/agents.js'
+import { normalizeOwnerPhone, findBusinessesByPhone } from '../lib/agents.js'
 
 const REGISTRATION_REQUIRED = ['business_name', 'category', 'phone', 'city', 'description'] as const
 const REGISTRATION_FIELD_LABELS: Record<(typeof REGISTRATION_REQUIRED)[number], string> = {
@@ -105,12 +105,14 @@ function fieldsFromFastCard(fast: FastCardFields) {
 export function registrationOwnerContext(context: any): {
   onBehalfOf?: string
   regForSelf?: boolean
+  anotherBusiness?: boolean
 } {
   const owner =
     typeof context?.onBehalfOf === 'string' ? normalizeOwnerPhone(context.onBehalfOf) : ''
   return {
     ...(owner ? { onBehalfOf: owner } : {}),
     ...(context?.regForSelf === true ? { regForSelf: true } : {}),
+    ...(context?.anotherBusiness === true ? { anotherBusiness: true } : {}),
   }
 }
 
@@ -170,6 +172,8 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       source: string
       onBehalfOf?: string
       regForSelf?: boolean
+      anotherBusiness?: boolean
+      candidateOwnerPhones?: string[]
     }
   ): Promise<void> => {
     // The owner's number wins over whatever the card says: the listing, its
@@ -179,8 +183,43 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
     // a card is the business line, not proof of ownership: keep it as the
     // calls number instead of handing the listing to whoever the print says.
     const cardPhone = registrationField(fields, 'phone')
+    // Image-first "another business": no owner was named, so the card's phone
+    // becomes the owner number (the agent/admin typed nothing). Only do this
+    // when explicitly in another-business mode, so self-registrations keep
+    // using the sender's own number.
+    let resolvedOnBehalfOf = opts.onBehalfOf || ''
+    if (!resolvedOnBehalfOf && opts.anotherBusiness && cardPhone) {
+      resolvedOnBehalfOf = cardPhone
+    }
     const ownerNumber =
-      normalizeOwnerPhone(opts.onBehalfOf || '') || normalizeOwnerPhone(from)
+      normalizeOwnerPhone(resolvedOnBehalfOf) || normalizeOwnerPhone(from)
+    // Image-first "another business": block duplicates on the resolved owner
+    // number, mirroring the typed-owner-number path.
+    const ownerFromCard = !opts.onBehalfOf && !!opts.anotherBusiness && !!cardPhone
+    if (ownerFromCard && ownerNumber) {
+      const existing = await findBusinessesByPhone(ownerNumber)
+      if (existing.length) {
+        await deps.sendText(
+          from,
+          [
+            '⚠️ *That number is already listed*',
+            '',
+            ...existing.map((r) => `🏪 *${r.name}* · ${r.business_id}`),
+            '',
+            'Only the owner can add a second listing on the same number. Ask them to register it themselves from their own WhatsApp.',
+            '',
+            'If the card shows a different number, send a clearer picture or type the number manually.',
+          ].join('\n')
+        )
+        await setConversationState(from, 'REGISTRATION_AWAITING_IMAGE', {
+          step: 'choose_material',
+          approvedPlan: opts.approvedPlan,
+          trialRequested: opts.trialRequested,
+          ...registrationOwnerContext({ anotherBusiness: true }),
+        })
+        return
+      }
+    }
     let phoneNote = ''
     if (ownerNumber) {
       const differs = !!cardPhone && mobileNational(cardPhone) !== mobileNational(ownerNumber)
@@ -216,8 +255,9 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       fields,
       missing,
       currentMissingIndex: 0,
-      ...(opts.onBehalfOf ? { onBehalfOf: opts.onBehalfOf } : {}),
+      ...(resolvedOnBehalfOf ? { onBehalfOf: normalizeOwnerPhone(resolvedOnBehalfOf) } : {}),
       ...(opts.regForSelf ? { regForSelf: true } : {}),
+      ...(opts.anotherBusiness ? { anotherBusiness: true } : {}),
     }
 
     if (missing.length) {
@@ -294,11 +334,48 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
     const elapsed = Date.now() - started
 
     if (hasRequiredCardField(fast)) {
-      await applyRegistrationExtraction(from, fieldsFromFastCard(fast!), {
+      const fields = fieldsFromFastCard(fast!)
+      const candidatePhones = (fast!.phones && fast!.phones.length ? fast!.phones : (fast!.phone ? [fast!.phone] : []))
+      // Image-first "another business" with more than one number on the card:
+      // ask which one owns the listing before proceeding.
+      if (ownerContext.anotherBusiness && candidatePhones.length > 1) {
+        await setConversationState(from, 'REGISTRATION_AWAITING_IMAGE', {
+          step: 'choose_owner_phone',
+          approvedPlan,
+          trialRequested,
+          ...ownerContext,
+          candidateOwnerPhones: candidatePhones,
+          pendingExtractedFields: fields,
+          pendingSource: 'fast_card',
+        })
+        await deps.sendButtons(
+          from,
+          '📞 *Which number owns this business?*\n\nTap the number that should receive orders, the portal link and customer replies.',
+          candidatePhones.map((p, i) => ({ id: `reg_owner_phone_${i}`, title: p.slice(0, 24) }))
+        )
+        return
+      }
+      // Image-first "another business" with no number on the card: fall back to
+      // typing the owner number.
+      if (ownerContext.anotherBusiness && !fast?.phone) {
+        await deps.sendText(
+          from,
+          'No phone number found on that image. Send the owner\'s WhatsApp number (e.g. 0771234567) or try a clearer picture.'
+        )
+        await setConversationState(from, 'REGISTRATION_AWAITING_IMAGE', {
+          step: 'choose_material',
+          approvedPlan,
+          trialRequested,
+          ...ownerContext,
+        })
+        return
+      }
+      await applyRegistrationExtraction(from, fields, {
         approvedPlan,
         trialRequested,
         source: 'fast_card',
         ...ownerContext,
+        candidateOwnerPhones: candidatePhones,
       })
       return
     }

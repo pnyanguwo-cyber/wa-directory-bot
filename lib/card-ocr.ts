@@ -15,6 +15,7 @@ export interface FastCardFields {
   business_name: string
   category: string
   phone: string
+  phones: string[]
   city: string
   description: string
   website: string
@@ -29,6 +30,7 @@ const SCHEMA = {
     business_name: { type: 'string' },
     category: { type: 'string' },
     phone: { type: 'string' },
+    phones: { type: 'array', items: { type: 'string' } },
     city: { type: 'string' },
     description: { type: 'string' },
     website: { type: 'string' },
@@ -50,10 +52,20 @@ export function normalizeFastCard(raw: unknown): FastCardFields | null {
   const obj = raw as Record<string, unknown>
   const phoneRaw = readString(obj.phone, 30)
   const phone = phoneRaw.replace(/[^\d+]/g, '')
+  const validPhone = /^\d{7,15}$|^\+\d{9,15}$/.test(phone) ? phone : ''
+  // Collect every phone-like value the model returned (primary + extras).
+  const phoneCandidates = new Set<string>()
+  if (validPhone) phoneCandidates.add(validPhone)
+  const rawPhones = Array.isArray(obj.phones) ? obj.phones : []
+  for (const p of rawPhones) {
+    const cleaned = readString(p, 30).replace(/[^\d+]/g, '')
+    if (/^\d{7,15}$|^\+\d{9,15}$/.test(cleaned)) phoneCandidates.add(cleaned)
+  }
   return {
     business_name: readString(obj.business_name, 120),
     category: readString(obj.category, 60),
-    phone: /^\d{7,15}$|^\+\d{9,15}$/.test(phone) ? phone : '',
+    phone: validPhone,
+    phones: [...phoneCandidates],
     city: readString(obj.city, 80),
     description: readString(obj.description, 400),
     website: readString(obj.website, 200),
@@ -80,7 +92,8 @@ export async function extractBusinessCardFast(
     `Return JSON with these keys:\n` +
     `- business_name: the trading name (not the person's name unless no business name is shown)\n` +
     `- category: a short category such as Plumbing, Bakery, Hardware, Clothing & Fashion, Transport\n` +
-    `- phone: the first phone or WhatsApp number, keeping the leading + if shown\n` +
+    `- phone: the primary phone or WhatsApp number, keeping the leading + if shown\n` +
+    `- phones: an array of EVERY phone or WhatsApp number visible on the card (include the primary too)\n` +
     `- city: the Zimbabwe city or town\n` +
     `- description: one short sentence saying what the business sells or does\n` +
     `- website, address, area, price_range: only when visible\n` +
