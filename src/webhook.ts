@@ -1940,6 +1940,7 @@ async function startImageFirstRegister(
   // Agents only ever register someone else's business, so they go straight to
   // the owner-number step instead of the self/other choice.
   if (!owner && !asSelf && fromAgent) {
+    console.log('[reg] agent with no owner yet -> promptOwnerNumber', from)
     await promptOwnerNumber(from, true)
     return
   }
@@ -1958,6 +1959,7 @@ async function startImageFirstRegister(
       : {}),
     ...(asSelf ? { regForSelf: true } : {}),
   })
+  console.log('[reg] setConversationState REGISTRATION_AWAITING_IMAGE saved=', saved, 'owner=', owner, 'from=', from)
   if (!saved) {
     await sendWhatsAppMessage(
       from,
@@ -2492,31 +2494,28 @@ async function handleListFormText(from: string, session: ChatSession, text: stri
 interface ShelfBiz { id: string; name: string; slug: string | null }
 
 async function findActiveListingsForPhone(phone: string): Promise<ShelfBiz[]> {
-  // Match the phone in every spelling the listing might be stored under: the
-  // agent flow normalises to 263..., but older listings (or a card read) can
-  // carry 077... or +263... . An exact .eq() miss here is what made an
-  // owner's product photo fall through to search.
-  const variants = new Set<string>()
+  // Match the phone in every spelling it can be stored under. Zimbabwe numbers
+  // arrive as 0773..., 263773..., +263773..., and sometimes a landline-style
+  // 026... prefix. Exact .eq()/.in() matching misses these, which is what
+  // made an owner's product photo fall through to search. To be safe we
+  // normalise to the last 9 digits (the national significant number) and
+  // compare against every business row in memory.
   const digits = (phone || '').replace(/\D/g, '')
-  if (digits) {
-    variants.add(digits)
-    if (digits.startsWith('263')) variants.add('0' + digits.slice(3))
-    else if (digits.startsWith('0')) variants.add('263' + digits.slice(1))
-    variants.add('+' + (digits.startsWith('263') ? digits : '263' + digits.replace(/^0/, '')))
-  }
-  const list = [...variants].filter(Boolean)
-  if (!list.length) return []
+  const tail = digits.length >= 9 ? digits.slice(-9) : digits
+  if (!tail) return []
+  console.log('[shelf] findActiveListingsForPhone input=', phone, 'tail=', tail)
   try {
     const { data } = await getSupabase()
       .from('businesses')
-      .select('id, name, slug, category, payment_status, verified')
-      .in('phone', list)
+      .select('id, name, slug, category, phone, payment_status, verified')
       .order('created_at', { ascending: false })
-      .limit(10)
-    const rows = (data as Array<{ id: string; name: string; slug: string | null; category: string[] | null; payment_status: string | null; verified: boolean | null }>) || []
+      .limit(500)
+    const rows = (data as Array<{ id: string; name: string; slug: string | null; category: string[] | null; phone: string | null; payment_status: string | null; verified: boolean | null }>) || []
     return rows.filter(r => {
       if ((r.category || []).includes('Personal Contact')) return false
-      // A live OR trial OR verified listing is a live shop for its owner.
+      const rowDigits = (r.phone || '').replace(/\D/g, '')
+      const rowTail = rowDigits.length >= 9 ? rowDigits.slice(-9) : rowDigits
+      if (rowTail !== tail) return false
       const status = String(r.payment_status || '').toLowerCase()
       if (status === 'active' || status === 'trial') return true
       if (r.verified === true) return true
@@ -3448,6 +3447,7 @@ async function handleBotMedia(
       session.step === 'item_photo')
   if (!forceSearch && kind === 'image' && !flowInProgress) {
     const bizList = await findActiveListingsForPhone(from)
+    console.log('[shelf] owner=', from, 'matchedShops=', bizList.map(b => b.name + ':' + b.id).join(','))
     if (bizList.length > 0) {
       // Don't guess: ask the owner whether this photo stocks their shop or
       // is a search, with buttons so they never have to type.
@@ -5161,6 +5161,7 @@ async function handleOwnerNumberEntry(
 async function confirmOwnerAndStart(from: string): Promise<void> {
   const session = await getSession(from)
   const owner = normalizeRegistrationOwner(session?.data.pendingOwner || '')
+  console.log('[reg] confirmOwnerAndStart from=', from, 'owner=', owner)
   if (!owner) {
     await sendWhatsAppMessage(from, 'That owner number expired - send *register* to start again.')
     return
@@ -5168,6 +5169,7 @@ async function confirmOwnerAndStart(from: string): Promise<void> {
   const pending = session?.data.pendingAgentMedia
   await resetForNewSearch(from, session)
   await startImageFirstRegister(from, { onBehalfOf: owner })
+  console.log('[reg] startImageFirstRegister returned, owner=', owner)
   if (pending?.id) {
     const media = await fetchWhatsAppMedia(pending.id)
     if (media) {
@@ -7345,6 +7347,34 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
   const castsCmd = /^casts$/i.test(clean)
   if (castsCmd) {
     await sendWhatsAppMessage(from, await renderCastsList())
+    return true
+  }
+
+  // checkshop <number> — trace whether an owner's number resolves to a live
+  // shop, with the phone variants tried and each matched row's status. Used to
+  // verify the shelf-upload fix without waiting for a real photo.
+  const checkShopCmd = clean.match(/^(?:checkshop|check shop|trace shop|shop check)\s+(.+)$/i)
+  if (checkShopCmd) {
+    const raw = checkShopCmd[1].trim()
+    const digits = raw.replace(/\D/g, '')
+    const tail = digits.length >= 9 ? digits.slice(-9) : digits
+    const shops = await findActiveListingsForPhone(raw)
+    const lines = [
+      `🔍 *Shop check for ${raw}*`,
+      `Normalised tail: ${tail || '(none)'}`,
+      `Matched live shops: ${shops.length}`,
+      '',
+    ]
+    if (shops.length) {
+      shops.forEach((s, i) => {
+        lines.push(`${i + 1}. ${s.name} · ${s.id} · ${s.slug || '(no slug)'}`)
+      })
+    } else {
+      lines.push('No live shop found for this number.')
+      lines.push('')
+      lines.push('Tips: try the owner number exactly as stored, or check *info <business>* to see the stored phone.')
+    }
+    await sendWhatsAppMessage(from, lines.join('\n'))
     return true
   }
 

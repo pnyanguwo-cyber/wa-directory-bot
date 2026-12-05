@@ -104,13 +104,11 @@ export type ListedBusiness = {
   created_at: string | null
 }
 
-/** The phone spellings a listing can be stored under. */
-function phoneVariants(phone: string): string[] {
-  const number = normalizeOwnerPhone(phone)
-  if (!number) return []
-  const variants = new Set<string>([number, `+${number}`])
-  if (number.startsWith('263')) variants.add(`0${number.slice(3)}`)
-  return [...variants]
+/** Match by the last 9 digits so 0773..., 263773..., +263773... and any
+ *  landline-style prefix all resolve to the same owner. */
+function phoneTail(phone: string): string {
+  const digits = (phone || '').replace(/\D/g, '')
+  return digits.length >= 9 ? digits.slice(-9) : digits
 }
 
 /**
@@ -118,18 +116,18 @@ function phoneVariants(phone: string): string[] {
  * ignored: a contact card should never block a business listing.
  */
 export async function findBusinessesByPhone(phone: string): Promise<ListedBusiness[]> {
-  const variants = phoneVariants(phone)
-  if (!variants.length) return []
+  const tail = phoneTail(phone)
+  if (!tail) return []
   try {
     const { data } = await getSupabase()
       .from('businesses')
       .select('id, name, business_id, phone, category, created_at')
-      .in('phone', variants)
       .order('created_at', { ascending: true })
-      .limit(10)
-    return ((data || []) as ListedBusiness[]).filter(
-      (row) => !(row.category || []).includes('Personal Contact')
-    )
+      .limit(500)
+    return ((data || []) as ListedBusiness[]).filter((row) => {
+      if ((row.category || []).includes('Personal Contact')) return false
+      return phoneTail(row.phone || '') === tail
+    })
   } catch {
     return []
   }
