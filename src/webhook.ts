@@ -3449,7 +3449,21 @@ async function handleBotMedia(
   if (!forceSearch && kind === 'image' && !flowInProgress) {
     const bizList = await findActiveListingsForPhone(from)
     if (bizList.length > 0) {
-      await handleShelfBatchImage(from, null, mediaId, caption, mediaMsgId, bizList)
+      // Don't guess: ask the owner whether this photo stocks their shop or
+      // is a search, with buttons so they never have to type.
+      await saveSession(from, 'owner_photo_choice', {
+        pendingOwnerMedia: { id: mediaId, caption: caption || '', messageId: mediaMsgId },
+        pendingOwnerShops: bizList,
+      } as ChatSessionData)
+      await sendInteractiveButtons(
+        from,
+        '📷 *Photo received*\n\nAdd it to your shop shelf, or search the directory for it?',
+        [
+          { id: 'owner_photo_shelf', title: '🧺 Add to shop' },
+          { id: 'owner_photo_search', title: '🔍 Search item' },
+        ],
+        mediaMsgId
+      )
       return
     }
   }
@@ -7338,6 +7352,39 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
 }
 
 async function handleAction(from: string, session: ChatSession | null, action: string, msgId?: string) {
+  // Owner photo choice: a live-shop owner sent a photo with no clear intent.
+  // Their pick routes the held photo to the shelf upload or to search.
+  if (action === 'owner_photo_shelf' || action === 'owner_photo_search') {
+    const current = await getSession(from)
+    const pending = current?.data.pendingOwnerMedia
+    const shops = current?.data.pendingOwnerShops || []
+    await clearSession(from)
+    if (!pending?.id) {
+      await sendWhatsAppMessage(from, 'That photo is no longer waiting. Send it again.')
+      return
+    }
+    if (action === 'owner_photo_search') {
+      await handleBotMedia(
+        from,
+        null,
+        { type: 'image', image: { id: pending.id, caption: pending.caption || '' } },
+        pending.messageId || '',
+        { forceSearch: true }
+      )
+      return
+    }
+    // Shelf: run the batch upload against the owner's shops.
+    await handleShelfBatchImage(
+      from,
+      null,
+      pending.id,
+      pending.caption || '',
+      pending.messageId || '',
+      shops
+    )
+    return
+  }
+
   // Registration review buttons: Edit reopens the same ready-to-publish card,
   // and Publish from the OCR review submits without a second "proceed" step.
   if (action === 'reg_review_publish' || action === 'reg_edit') {

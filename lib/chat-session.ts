@@ -49,6 +49,10 @@ export interface ChatSessionData {
   // A photo sent before the owner number was known. It is read as soon as the
   // number arrives, so an agent does not have to send it twice.
   pendingAgentMedia?: { id: string; caption?: string; messageId?: string }
+  // A photo an owner sent with no clear intent. Held while they pick whether
+  // it stocks their shop shelf or is a directory search.
+  pendingOwnerMedia?: { id: string; caption?: string; messageId?: string }
+  pendingOwnerShops?: Array<{ id: string; name: string; slug: string | null }>
   // Interactive category tree (admin): guided connect inputs and the
   // connection picked from the ✂️ disconnect list. `treeLink` is resolved from
   // `treeLinks` the moment a row is tapped, so an expired list cannot act on
