@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
-    "@wa-directory/shared": "github:pnyanguwo-cyber/wa-directory-shared#82649e3"
+    "@wa-directory/shared": "github:pnyanguwo-cyber/wa-directory-shared#39b04d22f305ae6f38ccd31e898bab7b5c963b6f"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

@@ -11113,6 +11113,18 @@ export async function POST(request: Request) {
         // Known contact must be captured BEFORE the upsert below, or every
         // message looks like a first hello.
         const wasKnown = await hasSeenContact(from)
+        if (lower === 'cancel' || lower === 'end') {
+          await clearSession(from)
+          await sendWhatsAppMessage(from, '❌ Cancelled. Send *register* to start a new listing, or *help* for options.')
+          continue
+        }
+        if (lower === 'register' || lower === 'register business' || lower === 'register another' ||
+            lower === 'register another business' || lower === 'register another listing') {
+          await clearSession(from)
+          await clearConversationState(from)
+          await startImageFirstRegister(from)
+          continue
+        }
         if (lower === 'stop') {
           await markBotContactOptOut(from)
           await clearSession(from)
