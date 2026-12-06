@@ -11126,8 +11126,9 @@ export async function POST(request: Request) {
             : '❌ Cancelled. Send *register* to start a new listing, or *help* for options.')
           continue
         }
-        if (lowerNorm === 'register' || lowerNorm === 'register business' || lowerNorm === 'register another' ||
-            lowerNorm === 'register another business' || lowerNorm === 'register another listing') {
+        if (lowerNorm === 'register' || lowerNorm === 'register business' || lowerNorm === 'register company' ||
+            lowerNorm === 'register another' || lowerNorm === 'register another business' ||
+            lowerNorm === 'register another company' || lowerNorm === 'register another listing') {
           await clearSession(from)
           await clearConversationState(from)
           await startImageFirstRegister(from)
