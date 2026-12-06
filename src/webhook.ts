@@ -742,6 +742,27 @@ function findArea(city: string, text: string): string | null {
   return null
 }
 
+// Heuristic: does this free-text message look like a business listing being
+// pasted in, rather than a search query? Used to route out-of-nowhere business
+// descriptions into registration + extraction instead of a directory search.
+function looksLikeBusinessListing(text: string): boolean {
+  const t = (text || '').trim()
+  if (t.length < 30) return false
+  const lower = t.toLowerCase()
+  const labels = ['name:', 'phone:', 'city:', 'category:', 'categories:', 'bio:', 'description:', 'address:', 'area:', 'website:', 'prices:', 'price:', 'email:']
+  const labelHits = labels.filter(l => lower.includes(l)).length
+  if (labelHits >= 2) return true
+  const hasPhone = /(?:\+?263|0)\s?7\d[\s-]?\d{3}[\s-]?\d{4}/.test(t)
+  const hasCity = !!findCity(t)
+  const chunks = t.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean)
+  const multi = chunks.length >= 3
+  if (hasPhone && (hasCity || multi)) return true
+  if (hasPhone && labelHits >= 1) return true
+  if (multi && hasCity && t.length > 60) return true
+  if (/\b(selling|services?|products?|shop|hardware|salon|plumber|electrician|carpenter|tailor|bakery|restaurant|pharmacy|clinic|garage|workshop)\b/i.test(t) && hasCity && t.length > 80) return true
+  return false
+}
+
 // ── Product / location search helpers ────────────────────────────────────
 
 interface BotBusinessRow {
@@ -12082,6 +12103,14 @@ export async function POST(request: Request) {
             // Open the photo/manual step instead of the old plan screen.
             await startImageFirstRegister(from)
           }
+          continue
+        }
+
+        // Smart detection: a message that reads like a pasted business listing
+        // should start registration + extraction instead of a directory search.
+        if (!session && looksLikeBusinessListing(text)) {
+          appendTranscript(from, text)
+          await startRegister(from, text)
           continue
         }
 
