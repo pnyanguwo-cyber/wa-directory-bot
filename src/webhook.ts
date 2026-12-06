@@ -1934,7 +1934,10 @@ async function startImageFirstRegister(
   const fromAgent = await isAgent(from)
 
   // An admin starting a registration chooses whose business it is first.
-  if (!owner && !asSelf && (await isBotAdmin(from))) {
+  // Skip the choice when the admin already picked self/another (or an agent
+  // flow already set anotherBusiness), otherwise tapping "Another business"
+  // loops back to this screen.
+  if (!owner && !asSelf && !opts.anotherBusiness && (await isBotAdmin(from))) {
     await showAdminRegistrationChoice(from)
     return
   }
