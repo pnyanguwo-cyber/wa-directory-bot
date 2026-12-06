@@ -11113,26 +11113,24 @@ export async function POST(request: Request) {
         // Known contact must be captured BEFORE the upsert below, or every
         // message looks like a first hello.
         const wasKnown = await hasSeenContact(from)
-        if (lower === 'cancel' || lower === 'end') {
+        const lowerNorm = lower.replace(/[\[\]]/g, '').trim().replace(/\s+/g, ' ')
+        if (lowerNorm === 'cancel' || lowerNorm === 'end' || lowerNorm === 'stop') {
+          if (lowerNorm === 'stop') await markBotContactOptOut(from)
           await clearSession(from)
-          await sendWhatsAppMessage(from, '❌ Cancelled. Send *register* to start a new listing, or *help* for options.')
+          await clearConversationState(from)
+          await sendWhatsAppMessage(from, lowerNorm === 'stop'
+            ? 'Okay 👌 You will not hear from us again. Reply *help* if you ever want to browse again.'
+            : '❌ Cancelled. Send *register* to start a new listing, or *help* for options.')
           continue
         }
-        if (lower === 'register' || lower === 'register business' || lower === 'register another' ||
-            lower === 'register another business' || lower === 'register another listing') {
+        if (lowerNorm === 'register' || lowerNorm === 'register business' || lowerNorm === 'register another' ||
+            lowerNorm === 'register another business' || lowerNorm === 'register another listing') {
           await clearSession(from)
           await clearConversationState(from)
           await startImageFirstRegister(from)
           continue
         }
-        if (lower === 'stop') {
-          await markBotContactOptOut(from)
-          await clearSession(from)
-          await sendWhatsAppMessage(from, 'Okay 👌 You will not hear from us again. Reply *help* if you ever want to browse again.')
-          continue
-        } else {
-          await upsertBotContact(from, waName, contactSession && contactSession.step !== 'idle' ? contactSession.step : '')
-        }
+        await upsertBotContact(from, waName, contactSession && contactSession.step !== 'idle' ? contactSession.step : '')
         let session = contactSession
         // 'idle' is the placeholder row a shelved draft sits on when no flow is
         // open: treat it as no active step — the draft itself is read from the
