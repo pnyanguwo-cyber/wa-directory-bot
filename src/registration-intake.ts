@@ -15,6 +15,7 @@ import {
   logOnboarding,
   maskPhone,
   matchCategoryAgainst,
+  digitsOnly,
 } from '@wa-directory/shared'
 import type { PlanType } from '@wa-directory/shared'
 import type { InteractiveButton } from '@wa-directory/shared'
@@ -182,7 +183,7 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
     // bot - the sender, or the owner an admin/agent named. A number printed on
     // a card is the business line, not proof of ownership: keep it as the
     // calls number instead of handing the listing to whoever the print says.
-    const cardPhone = registrationField(fields, 'phone')
+    const cardPhone = registrationField(fields, 'phone') || registrationField(fields, 'whatsapp')
     // Image-first "another business": no owner was named, so the card's phone
     // becomes the owner number (the agent/admin typed nothing). Only do this
     // when explicitly in another-business mode, so self-registrations keep
@@ -229,6 +230,10 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
         ...(differs && !registrationField(fields, 'calls')
           ? { calls: registrationExtractedField(cardPhone) }
           : {}),
+      }
+      // Never keep a calls number that is identical to the WhatsApp number.
+      if (registrationField(fields, 'calls') && digitsOnly(registrationField(fields, 'calls')) === digitsOnly(ownerNumber)) {
+        delete (fields as any).calls
       }
       if (differs) {
         phoneNote = [

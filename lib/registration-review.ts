@@ -4,6 +4,7 @@
  * Pure functions - the webhook keeps the sending and the shared state calls.
  */
 import { normalizeOwnerPhone } from './agents.js'
+import { digitsOnly } from '@wa-directory/shared'
 
 export type RegistrationReviewEdit = { key: string; label: string; value: string }
 
@@ -45,7 +46,9 @@ export function buildRegistrationListing(
     description: registrationField(fields, 'description'),
     website: registrationField(fields, 'website'),
     address: registrationField(fields, 'address'),
-    calls: registrationField(fields, 'calls'),
+    calls: registrationField(fields, 'calls') && digitsOnly(registrationField(fields, 'calls')) !== digitsOnly(cardPhone || ownerPhone || '')
+      ? registrationField(fields, 'calls')
+      : '',
     priceRange: registrationField(fields, 'price_range'),
     requestedCategory: registrationField(fields, 'requested_category'),
     notify: false,
@@ -76,12 +79,15 @@ export function registrationReviewLines(context: {
   password?: string
 }): string[] {
   const fields = context.fields || {}
+  const phoneVal = registrationField(fields, 'phone')
+  const callsVal = registrationField(fields, 'calls')
+  const showCalls = !!callsVal && digitsOnly(callsVal) !== digitsOnly(phoneVal)
   const rows: Array<[string, string]> = [
     ['Name', registrationField(fields, 'business_name')],
     ['Category', registrationField(fields, 'category')],
     ['City', registrationField(fields, 'city')],
-    ['Phone', registrationField(fields, 'phone')],
-    ['Calls', registrationField(fields, 'calls')],
+    ['Phone', phoneVal],
+    ...(showCalls ? ([['Calls', callsVal]] as Array<[string, string]>) : []),
     ['Area', registrationField(fields, 'area')],
     ['Description', registrationField(fields, 'description')],
     ['Website', registrationField(fields, 'website')],
