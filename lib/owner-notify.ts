@@ -26,6 +26,7 @@ export interface LiveBusiness {
   phone: string | null
   slug: string | null
   username?: string | null
+  short_url?: string | null
 }
 
 /**
@@ -95,14 +96,15 @@ function liveDetails(
   biz: LiveBusiness,
   portalLines: string[],
   slug: string,
-  channelLines: string[]
+  channelLines: string[],
+  profileUrl: string
 ): string {
   return [
     '🎉 *You are live on WA Directory!*',
     '',
     `${biz.name} is approved${biz.username ? ` (@${biz.username})` : ''} - customers can find you and your products in search now.`,
     '',
-    `🏢 Profile: ${SITE_URL}/business/${slug}`,
+    `🏢 Profile: ${profileUrl}`,
     `🌐 Website: ${SITE_URL}/site/${slug}`,
     ...portalLines,
     '',
@@ -171,9 +173,26 @@ export async function notifyOwnerLive(
   }
 
   const slug = biz.slug || biz.id
+  // Prefer the short link the team pasted onto the listing, then the free
+  // /u/<username> shortcut, then the full profile URL.
+  let shortUrl = (biz.short_url || '').trim()
+  if (!shortUrl) {
+    try {
+      const { data } = await getSupabase()
+        .from('businesses')
+        .select('short_url')
+        .eq('id', biz.id)
+        .maybeSingle()
+      shortUrl = String((data as { short_url?: string | null } | null)?.short_url || '').trim()
+    } catch {
+      // Keep falling back.
+    }
+  }
+  const profileUrl =
+    shortUrl || (biz.username ? `${SITE_URL}/u/${biz.username}` : `${SITE_URL}/business/${slug}`)
   const portalLines = await portalAccessLines(biz)
   const channelLines = await channelInviteLines()
-  const details = liveDetails(biz, portalLines, slug, channelLines)
+  const details = liveDetails(biz, portalLines, slug, channelLines, profileUrl)
 
   // Free-form first: it carries every link and works whenever the owner has
   // messaged in the last 24h. Digits-only `to` — a '+' is rejected by Meta.
@@ -189,7 +208,7 @@ export async function notifyOwnerLive(
   try {
     templateOk = await sendWhatsAppTemplate(to, templateName, [
       biz.name,
-      `${SITE_URL}/business/${slug}`,
+      profileUrl,
     ])
   } catch (e) {
     console.error('[owner-notify] go-live template failed:', e)

@@ -26,12 +26,14 @@ import {
   SITE_URL,
   digitsOnly,
 } from '@wa-directory/shared'
+import { saveSession, clearSession } from './chat-session.js'
 
 export interface OwnedSite {
   id: string
   name: string
   slug: string | null
   username: string | null
+  short_url: string | null
   verified: boolean | null
   payment_status: string | null
   generate_site: boolean | null
@@ -69,7 +71,7 @@ async function sitesFor(phone: string): Promise<OwnedSite[]> {
 
   const { data, error } = await getSupabase()
     .from('businesses')
-    .select('id, name, slug, username, verified, payment_status, generate_site')
+    .select('id, name, slug, username, short_url, verified, payment_status, generate_site')
     .in('phone', variants)
     .limit(3)
   if (error) return []
@@ -84,10 +86,11 @@ function renderSites(sites: OwnedSite[]): string {
   ]
   for (const s of sites) {
     const slug = s.slug || s.id
+    const profile = (s.short_url || '').trim() || (s.username ? `${SITE_URL}/u/${s.username}` : `${SITE_URL}/business/${s.username || slug}`)
     lines.push(
       `*${s.name}*`,
       `🌐 ${SITE_URL}/site/${slug}`,
-      `🏢 ${SITE_URL}/business/${s.username || slug}`,
+      `🏢 ${profile}`,
       ''
     )
   }
@@ -176,4 +179,82 @@ export async function replyToWebsiteAsk(phone: string, text: string): Promise<bo
   }
   await logBotMessage(digits, 'out', 'text', body).catch(() => {})
   return true
+}
+
+// ── Website removal (turn off) flow ────────────────────────────────────────
+// Phrases like "I don't need a website", "turn off my website", "remove
+// website" etc. We never silently flip generate_site; we confirm first.
+const REMOVAL_PHRASE =
+  /\b(remove|delete|turn\s*off|disable|shut\s*(down|off)|switch\s*off|take\s*down|hide|no\s*longer\s*(need|want)|don'?t\s*need|do\s*not\s*need|don'?t\s*want|do\s*not\s*want|i\s*need\s*no|not\s*needed|stop\s*(showing|displaying))\b/i
+
+export function isWebsiteRemovalRequest(text: string): boolean {
+  const t = (text || '').replace(/\s+/g, ' ').trim()
+  if (!t || t.length > 200) return false
+  if (!REMOVAL_PHRASE.test(t)) return false
+  return /\b(website|site|web\s*page|webpage|web)\b/i.test(t)
+}
+
+export async function requestWebsiteRemoval(phone: string): Promise<boolean> {
+  const digits = digitsOnly(phone)
+  if (digits.length < 9) return false
+  let sites: OwnedSite[] = []
+  try {
+    sites = await sitesFor(phone)
+  } catch {
+    return false
+  }
+  const liveSites = sites.filter(live)
+  if (!liveSites.length) {
+    const body = sites.length
+      ? '⏳ Your listing is not live yet, so there is no website to turn off. It will appear automatically once your listing is approved and active.'
+      : 'You do not have a live website on WA Directory to turn off. If you are listed under another number, reply *person* and an admin will help.'
+    try {
+      await sendWhatsAppMessage(digits, body)
+      await logBotMessage(digits, 'out', 'text', body).catch(() => {})
+    } catch {
+      return false
+    }
+    return true
+  }
+  const site = liveSites[0]
+  const name = site.name
+  const body = `⚠️ *Turn off your website?*\n\nAre you sure you want to turn off the website for *${name}*?\n\nOnce turned off, customers will no longer be able to view your WA Directory website. You can turn it back on at any time from your portal or by asking us.`
+  try {
+    await saveSession(digits, 'website_remove_confirm', { websiteRemoveBizId: site.id, websiteRemoveBizName: name })
+    await sendInteractiveButtons(digits, body, [
+      { id: 'website_remove_yes', title: '✅ Yes, turn off' },
+      { id: 'website_remove_no', title: '❌ No, keep it' },
+    ])
+    await logBotMessage(digits, 'out', 'text', body).catch(() => {})
+  } catch {
+    return false
+  }
+  return true
+}
+
+export async function confirmWebsiteRemoval(phone: string, bizId: string): Promise<void> {
+  const digits = digitsOnly(phone)
+  try {
+    await getSupabase().from('businesses').update({ generate_site: false }).eq('id', bizId)
+  } catch {
+    // best-effort
+  }
+  const body = '✅ Your website has been turned off. Customers will no longer see it. You can turn it back on anytime from your portal or by messaging us.'
+  try {
+    await sendWhatsAppMessage(digits, body)
+    await logBotMessage(digits, 'out', 'text', body).catch(() => {})
+  } catch {
+    // ignore
+  }
+}
+
+export async function cancelWebsiteRemoval(phone: string): Promise<void> {
+  const digits = digitsOnly(phone)
+  const body = '👍 No changes made. Your website is still live.'
+  try {
+    await sendWhatsAppMessage(digits, body)
+    await logBotMessage(digits, 'out', 'text', body).catch(() => {})
+  } catch {
+    // ignore
+  }
 }

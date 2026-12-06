@@ -70,7 +70,7 @@ import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, pr
 import { renderSocialReply } from '../lib/social-intent.js'
 import { classifyOffTopic, renderOffTopicReply } from '../lib/off-topic.js'
 import { isSupportRequest } from '../lib/support-intent.js'
-import { replyToWebsiteAsk } from '../lib/owner-website.js'
+import { replyToWebsiteAsk, isWebsiteRemovalRequest, requestWebsiteRemoval, confirmWebsiteRemoval, cancelWebsiteRemoval } from '../lib/owner-website.js'
 import { withPhoneLock } from '../lib/phone-lock.js'
 import { semanticPhotoHint, type SemanticHint } from '../lib/semantic-search.js'
 import {
@@ -420,13 +420,13 @@ async function businessLinkLines(businessId?: string | null): Promise<string[]> 
   try {
     const { data } = await getSupabase()
       .from('businesses')
-      .select('slug, username')
+      .select('slug, username, short_url')
       .eq('id', businessId)
       .maybeSingle()
-    const key = String((data as { slug?: string | null; username?: string | null } | null)?.slug ||
-      (data as { username?: string | null } | null)?.username ||
-      businessId)
-    return [`🏢 Profile: ${SITE_URL}/business/${key}`, `🌐 Website: ${SITE_URL}/site/${key}`]
+    const row = data as { slug?: string | null; username?: string | null; short_url?: string | null } | null
+    const key = String(row?.slug || row?.username || businessId)
+    const profile = (row?.short_url || '').trim() || (row?.username ? `${SITE_URL}/u/${row.username}` : `${SITE_URL}/business/${key}`)
+    return [`🏢 Profile: ${profile}`, `🌐 Website: ${SITE_URL}/site/${key}`]
   } catch {
     return []
   }
@@ -2048,32 +2048,96 @@ async function sendAdminRegistrationSummary(from: string, ownerPhone: string) {
 
   const { data: biz } = await getSupabase()
     .from('businesses')
-    .select('name, slug, business_id, username, website, edit_token')
+    .select('id, name, slug, business_id, username, website, edit_token, short_url, website_short_url')
     .eq('id', context.businessId)
     .maybeSingle()
   if (!biz) return
 
-  const profile = biz.slug ? `${SITE_URL}/business/${biz.slug}` : ''
+  const slug = biz.slug || biz.id
+  const profileLong = biz.slug ? `${SITE_URL}/business/${biz.slug}` : ''
+  const profile =
+    String((biz as { short_url?: string | null }).short_url || '').trim() ||
+    (biz.username ? `${SITE_URL}/u/${biz.username}` : profileLong)
+  const website = String((biz as { website_short_url?: string | null }).website_short_url || '').trim() || `${SITE_URL}/site/${slug}`
   const setup = biz.edit_token
     ? `${SITE_URL}/account-setup?token=${biz.edit_token}`
     : ''
+  const channel = await channelLinkRaw()
+  const botNumberRaw = (process.env.WHATSAPP_BOT_NUMBER || '').replace(/\D/g, '')
+  const botNumber = botNumberRaw ? `+${botNumberRaw}` : ''
+  const channelLink = channel || 'https://whatsapp.com/channel/0029Vb90F2B60eBcE52vnk1S'
+  const setupLink = setup || `${SITE_URL}/portal`
   const card = [
-    `🏪 *${biz.name}* is now on WA Directory`,
+    `Good news! We've added *${biz.name}* to *WA Directory* to help more customers discover your business.`,
     '',
-    `Hello! A WA Directory field agent registered *${biz.name}* for you today.` +
-      ' Submitting a listing is free and nothing has been charged.',
+    'Your business was identified using publicly available information, such as business signs, advertising boards and other public listings.',
     '',
-    `Business ID: ${biz.business_id}`,
-    ...(biz.username ? [`Username: @${biz.username}`] : []),
-    ...(profile ? [`Your listing: ${profile}`] : []),
-    ...(biz.website ? [`Your website: ${biz.website}`] : []),
-    `Portal: ${SITE_URL}/login`,
-    ...(setup ? [`First time? Set your password here: ${setup}`] : []),
+    '**Your business is now discoverable on Whatsapp across Zimbabwe!** 🇿🇼',
     '',
-    `Your number +${ownerPhone} owns this listing - customer replies, orders and edits all come to you.`,
+    'Customers can find you by:',
+    '- Searching for your business name.',
+    '- Looking for your products or services in a particular location.',
+    '- Discovering what you offer from anywhere in Zimbabwe.',
     '',
-    'Keep this message for your login details. Reply *help* here any time.',
-  ].join('\n')
+    '🏪 **YOUR BUSINESS LISTING**',
+    '',
+    `Business ID: \`${biz.business_id}\``,
+    ...(biz.username ? [`Username: \`@${biz.username}\``] : []),
+    '',
+    '🌐 Business website:',
+    website,
+    '',
+    '👤 Business profile:',
+    profile,
+    '',
+    '🔑 **TAKE CONTROL OF YOUR LISTING**',
+    '',
+    'Set your password to access your business portal:',
+    '',
+    setupLink,
+    '',
+    'From your portal, you can:',
+    '- Edit your business name, description, location and contact details.',
+    '- Update your products and services.',
+    '- Upload shop and product images.',
+    '- Manage your online business presence.',
+    '- Turn your website on or off',
+    '',
+    '📸 **ADD PRODUCTS DIRECTLY THROUGH WHATSAPP**',
+    '',
+    'No need to log in every time you want to add a product!',
+    '',
+    `1. Open our WhatsApp chatbot. - ${botNumber || 'our bot number'}`,
+    '2. Send a picture or pictures ( 5 maximum) at a time',
+    '3. Follow the prompts to submit your product names, prices and photos.',
+    '',
+    'Your products can then appear on your business profile for customers to discover.',
+    '',
+    '💚 **IT\'S FREE TO GET STARTED!**',
+    '',
+    'Your business listing is free. There is no payment required to claim or manage your listing.',
+    '',
+    '💬 **NEED HUMAN ASSISTANCE?**',
+    '',
+    'Our support team is available on WhatsApp:',
+    'https://wa.me/263773791864',
+    'Send `REGISTER` if you\'re new, or follow the product upload option if your account is already linked.',
+    '',
+    '🤖 **WANT TO USE WA DIRECTORY?**',
+    '',
+    'Find businesses, products and services directly on WhatsApp using the same number.',
+    '',
+    '📢 **STAY CONNECTED**',
+    '',
+    'Join our WhatsApp channel to discover more about WA Directory, receive platform updates and learn about new features:',
+    '',
+    channelLink,
+    '',
+    'Know a friend, colleague or fellow business owner who could benefit from WA Directory? Forward this message and help us bring more Zimbabwean businesses online!',
+    `They Just send REGISTER to ${botNumber || 'our bot number'}`,
+    '',
+    'Thank you for being part of WA Directory. We\'re helping Zimbabwean businesses get discovered, one listing at a time! 🇿🇼',
+  ].filter(Boolean).join('\n')
 
   if (await isAgent(from)) {
     await notifyAdminsText(
@@ -2844,6 +2908,23 @@ async function shelfPhotoFlight(from: string, delta: 1 | -1 | 0): Promise<number
   })
 }
 
+/** Flight counter for the owner-photo collect window (Add to shop / Search prompt). */
+async function ownerPhotoFlight(from: string, delta: 1 | -1 | 0): Promise<number> {
+  const key = `ownerphoto:flight:${digitsOnly(from)}`
+  return withPhoneLock('ownerphoto-count', from, async () => {
+    let count = 0
+    try {
+      const parsed = JSON.parse((await getBotSetting(key)) || '{}')
+      if (Date.now() - Number(parsed.at || 0) < 90_000) count = Number(parsed.count) || 0
+    } catch {
+      count = 0
+    }
+    count = Math.max(0, count + delta)
+    if (delta !== 0) await setBotSetting(key, JSON.stringify({ count, at: Date.now() }))
+    return count
+  })
+}
+
 /** Add one photo to the shelf batch. Recognition starts on arrival, but the
  * bot stays quiet for 5 seconds after the last photo so a fast 2-5 photo run
  * is analysed as one batch instead of interrupting after each image. */
@@ -3012,6 +3093,91 @@ async function handleShelfBatchImage(
     if (counted) await shelfPhotoFlight(from, -1).catch(() => {})
   }
 }
+
+/** Shelf a collected burst of owner photos in one go. */
+async function handleShelfBatchImages(
+  from: string,
+  mediaList: { id: string; caption?: string; messageId?: string }[],
+  shops: ShelfBiz[],
+  mediaMsgId: string
+) {
+  const recognised: { imageUrl: string; found: ShelfBatchItem[] }[] = []
+  for (const m of mediaList) {
+    const media = await fetchWhatsAppMedia(m.id)
+    const imageUrl = media ? (await uploadLogoImage(new Uint8Array(media.buffer))) || '' : ''
+    if (!imageUrl) {
+      await sendWhatsAppMessage(from, "I couldn't save one of the photos. Send a JPG or PNG under 2MB.", m.messageId || mediaMsgId)
+      continue
+    }
+    const recognisedItems = media ? await recognizeShelfItems(media.buffer, media.mime, m.caption || '') : null
+    const captionName = stripPriceFromCaption(m.caption || '')
+    const fallbackItem: ShelfBatchItem = {
+      name: (captionName || 'Item').slice(0, 60),
+      price: priceFromCaption(m.caption || ''),
+      imageUrl,
+      nameUnknown: !captionName,
+    }
+    const found = recognisedItems && recognisedItems.length ? recognisedItems : [fallbackItem]
+    recognised.push({
+      imageUrl,
+      found: found.map(f => ({
+        name: f.name || 'Unnamed item',
+        price: f.price ?? null,
+        description: f.description || undefined,
+        imageUrl,
+        nameUnknown: f.nameUnknown,
+      })),
+    })
+  }
+  if (!recognised.length) return
+
+  await withPhoneLock('shelf-batch', from, async () => {
+    const latest = await getSession(from).catch(() => null)
+    const latestBatch = latest?.data.itemBatch
+    if (latestBatch?.phase === 'pricing' || latestBatch?.asking != null) {
+      await sendWhatsAppMessage(from, 'Finish the prices first, then send this photo again.', mediaMsgId)
+      return
+    }
+    let base = latestBatch
+    const items: ShelfBatchItem[] = [...(base?.items || [])]
+    let imageCount = base?.imageCount || 0
+    for (const r of recognised) {
+      if (imageCount >= SHELF_BATCH_MAX) break
+      imageCount++
+      items.push(...r.found)
+    }
+    const business = base?.businessId
+      ? { id: base.businessId, name: base.businessName }
+      : shops.length === 1
+        ? { id: shops[0].id, name: shops[0].name }
+        : { id: '', name: '' }
+    const batch: ItemBatch = {
+      businessId: business.id,
+      businessName: business.name,
+      items,
+      imageCount,
+      phase: 'collecting',
+      lastPhotoAt: Date.now(),
+      batchToken: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    }
+    await saveSession(from, 'item_batch', { itemBatch: batch })
+  })
+
+  const snap = await getSession(from).catch(() => null)
+  const batch = snap?.data.itemBatch
+  if (!batch) return
+  if (!batch.businessId) {
+    await askBatchShop(from, batch, mediaMsgId)
+    return
+  }
+  if (!batch.items.length) {
+    await clearSession(from)
+    await sendWhatsAppMessage(from, 'No items saved. Send your product photos again.', mediaMsgId)
+    return
+  }
+  await finalizeShelfBatch(from, snap!, mediaMsgId)
+}
+
 
 /** Recognised items: list them once, then ask each unpriced item in turn. */
 async function finalizeShelfBatch(from: string, session: ChatSession, msgId?: string) {
@@ -3281,7 +3447,7 @@ async function handleOrderPhotoReply(
     return
   }
   if (!mediaRateOk(from)) {
-    await sendWhatsAppMessage(from, 'You can send at most 5 photos per hour. Try again a little later.', mediaMsgId)
+    await sendWhatsAppMessage(from, `You can send at most 10 photos per hour. Try again a little later, or upload them in your portal: ${SITE_URL}/login`, mediaMsgId)
     return
   }
   void markRead(mediaMsgId, true).catch(() => {})
@@ -3474,21 +3640,81 @@ async function handleBotMedia(
     const bizList = await findActiveListingsForPhone(from)
     console.log('[shelf] owner=', from, 'matchedShops=', bizList.map(b => b.name + ':' + b.id).join(','))
     if (bizList.length > 0) {
-      // Don't guess: ask the owner whether this photo stocks their shop or
-      // is a search, with buttons so they never have to type.
-      await saveSession(from, 'owner_photo_choice', {
-        pendingOwnerMedia: { id: mediaId, caption: caption || '', messageId: mediaMsgId },
-        pendingOwnerShops: bizList,
-      } as ChatSessionData)
-      await sendInteractiveButtons(
-        from,
-        '📷 *Photo received*\n\nAdd it to your shop shelf, or search the directory for it?',
-        [
-          { id: 'owner_photo_shelf', title: '🧺 Add to shop' },
-          { id: 'owner_photo_search', title: '🔍 Search item' },
-        ],
-        mediaMsgId
-      )
+      // Collect a short burst of photos first, then ask once.
+      const existing = session?.step === 'owner_photo_choice' ? (session.data || {}) : null
+
+      if (existing && existing.choicePrompted) {
+        const arr = [...(Array.isArray(existing.pendingOwnerMedia) ? existing.pendingOwnerMedia : (existing.pendingOwnerMedia ? [existing.pendingOwnerMedia] : [])), { id: mediaId, caption: caption || '', messageId: mediaMsgId }]
+        await saveSession(from, 'owner_photo_choice', { ...existing, pendingOwnerMedia: arr, lastPhotoAt: Date.now() } as ChatSessionData)
+        await sendWhatsAppMessage(from, '📷 Added to the pending set (' + arr.length + ' photos). Use the buttons above to decide.', mediaMsgId)
+        return
+      }
+
+      await ownerPhotoFlight(from, 1)
+      let counted = true
+      const closeBurst = async (token: string) => {
+        if (!counted) return
+        counted = false
+        const left = await ownerPhotoFlight(from, -1)
+        if (left > 0) return
+        await new Promise<void>(r => setTimeout(r, 5000))
+        if ((await ownerPhotoFlight(from, 0)) > 0) return
+        const snap = await getSession(from).catch(() => null)
+        const now = snap?.data
+        if (!now || now.choicePrompted || snap?.step !== 'owner_photo_choice') return
+        if (now.batchToken !== token) return
+        const arr = Array.isArray(now.pendingOwnerMedia) ? now.pendingOwnerMedia : (now.pendingOwnerMedia ? [now.pendingOwnerMedia] : [])
+        await saveSession(from, 'owner_photo_choice', { ...now, choicePrompted: true } as ChatSessionData)
+        const count = arr.length || 1
+        const lastMsgId = (arr[arr.length - 1] && arr[arr.length - 1].messageId) || mediaMsgId
+        await sendInteractiveButtons(
+          from,
+          '📷 *' + count + ' photo' + (count > 1 ? 's' : '') + ' received*\n\nAdd to your shop shelf, or search the directory for ' + (count > 1 ? 'them' : 'it') + '?',
+          [
+            { id: 'owner_photo_shelf', title: '🧺 Add to shop' },
+            { id: 'owner_photo_search', title: '🔍 Search item' },
+          ],
+          lastMsgId
+        )
+      }
+
+      try {
+        const outcome = await withPhoneLock('owner-photo-choice', from, async () => {
+          const latest = await getSession(from).catch(() => null)
+          const latestData = latest?.step === 'owner_photo_choice' ? (latest.data || {}) : null
+          const latestInWindow = !!latestData && !latestData.choicePrompted && (Date.now() - Number(latestData.lastPhotoAt || 0)) < 5000
+
+          if (latestData && latestData.choicePrompted) {
+            const arr = [...(Array.isArray(latestData.pendingOwnerMedia) ? latestData.pendingOwnerMedia : (latestData.pendingOwnerMedia ? [latestData.pendingOwnerMedia] : [])), { id: mediaId, caption: caption || '', messageId: mediaMsgId }]
+            await saveSession(from, 'owner_photo_choice', { ...latestData, pendingOwnerMedia: arr, lastPhotoAt: Date.now() } as ChatSessionData)
+            return { kind: 'appended' as const, count: arr.length }
+          }
+
+          const arr = latestInWindow
+            ? [...(Array.isArray(latestData!.pendingOwnerMedia) ? latestData!.pendingOwnerMedia : (latestData!.pendingOwnerMedia ? [latestData!.pendingOwnerMedia] : [])), { id: mediaId, caption: caption || '', messageId: mediaMsgId }]
+            : [{ id: mediaId, caption: caption || '', messageId: mediaMsgId }]
+          const shops = latestInWindow ? (latestData!.pendingOwnerShops || bizList) : bizList
+          const token = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+          await saveSession(from, 'owner_photo_choice', {
+            pendingOwnerMedia: arr,
+            pendingOwnerShops: shops,
+            batchToken: token,
+            lastPhotoAt: Date.now(),
+            choicePrompted: false,
+          } as ChatSessionData)
+          return { kind: 'collected' as const, token }
+        })
+
+        if (outcome.kind === 'appended') {
+          await sendWhatsAppMessage(from, '📷 Added to the pending set (' + outcome.count + ' photos). Use the buttons above to decide.', mediaMsgId)
+          counted = false
+          await ownerPhotoFlight(from, -1).catch(() => {})
+          return
+        }
+        await closeBurst(outcome.token)
+      } finally {
+        if (counted) await ownerPhotoFlight(from, -1).catch(() => {})
+      }
       return
     }
   }
@@ -3496,7 +3722,7 @@ async function handleBotMedia(
   if (!mediaRateOk(from)) {
     await sendWhatsAppMessage(
       from,
-      'You can send at most 5 voice or photo tries per hour to keep things quick. Send it as text and I keep working.',
+      `You can send at most 10 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
       mediaMsgId
     )
     return
@@ -7411,31 +7637,36 @@ async function handleAction(from: string, session: ChatSession | null, action: s
   // Their pick routes the held photo to the shelf upload or to search.
   if (action === 'owner_photo_shelf' || action === 'owner_photo_search') {
     const current = await getSession(from)
-    const pending = current?.data.pendingOwnerMedia
+    const rawPending = current?.data.pendingOwnerMedia
+    const pendingList = Array.isArray(rawPending)
+      ? rawPending
+      : rawPending?.id
+        ? [rawPending]
+        : []
     const shops = current?.data.pendingOwnerShops || []
     await clearSession(from)
-    if (!pending?.id) {
+    if (!pendingList.length) {
       await sendWhatsAppMessage(from, 'That photo is no longer waiting. Send it again.')
       return
     }
     if (action === 'owner_photo_search') {
-      await handleBotMedia(
-        from,
-        null,
-        { type: 'image', image: { id: pending.id, caption: pending.caption || '' } },
-        pending.messageId || '',
-        { forceSearch: true }
-      )
+      for (const p of pendingList) {
+        await handleBotMedia(
+          from,
+          null,
+          { type: 'image', image: { id: p.id, caption: p.caption || '' } },
+          p.messageId || '',
+          { forceSearch: true }
+        )
+      }
       return
     }
     // Shelf: run the batch upload against the owner's shops.
-    await handleShelfBatchImage(
+    await handleShelfBatchImages(
       from,
-      null,
-      pending.id,
-      pending.caption || '',
-      pending.messageId || '',
-      shops
+      pendingList.map(p => ({ id: p.id, caption: p.caption || '', messageId: p.messageId || '' })),
+      shops,
+      (pendingList[pendingList.length - 1].messageId || '')
     )
     return
   }
@@ -10437,6 +10668,8 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
 
   // Payments are paused: every listing is submitted for approval and goes
   // live when an admin approves it. Never ask for EcoCash at sign-up.
+  const DEFAULT_CHANNEL_LINK = 'https://whatsapp.com/channel/0029Vb90F2B60eBcE52vnk1S'
+  const chLink = (await channelLinkRaw()) || DEFAULT_CHANNEL_LINK
   await sendWhatsAppMessage(
     from,
     [
@@ -10462,13 +10695,13 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
       `📱 Your QR codes (chat + portal): print them for customers:`,
       `${SITE_URL}/my-qr/${slug}`,
       '',
+      `📣 Free buyer leads on our WhatsApp channel: ${chLink}`,
       'Reply *help* anytime.',
     ].join('\n')
   )
 
-  // One-time channel pitch while the registration window is open: this is
-  // where live buyer needs surface, and quoting is one reply.
-  const chLink = await channelLinkRaw()
+  // Channel link always included so the registrant never misses it, even
+  // if the separate pitch message is dropped (closed 24h window).
   if (chLink) {
     await sendWhatsAppMessage(from, renderChannelPitch(chLink)).catch(() => {})
   }
@@ -10899,6 +11132,36 @@ export async function POST(request: Request) {
         // admin chat would lock the owner out of the bot.
         if (!fromIsAdmin && text && isSupportRequest(text)) {
           await startSupportHandoff(from, text, session || contactSession, waName)
+          continue
+        }
+
+        // ── Website removal confirmation ──────────────────────────────
+        // "I don't need a website" / "turn off my website" etc. Ask first.
+        if (!fromIsAdmin && session?.step === 'website_remove_confirm') {
+          const bizId = session.data?.websiteRemoveBizId as string | undefined
+          const yes = action === 'website_remove_yes' || /^y(es)?$/i.test((text || '').trim())
+          const no = action === 'website_remove_no' || /^n(o)?$/i.test((text || '').trim())
+          if (yes && bizId) {
+            await confirmWebsiteRemoval(from, bizId)
+            await clearSession(from)
+            continue
+          }
+          if (no) {
+            await cancelWebsiteRemoval(from)
+            await clearSession(from)
+            continue
+          }
+        }
+
+        // ── Website removal request ───────────────────────────────────
+        if (
+          !fromIsAdmin &&
+          text &&
+          familyOf(session?.step) !== 'register' &&
+          isWebsiteRemovalRequest(text) &&
+          (await requestWebsiteRemoval(from))
+        ) {
+          await resetForNewSearch(from, session)
           continue
         }
 
