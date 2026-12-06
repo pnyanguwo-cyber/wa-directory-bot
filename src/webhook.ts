@@ -2016,8 +2016,27 @@ async function sendRegisterChoice(from: string) {
   await startImageFirstRegister(from)
 }
 async function applyRegistrationReviewEdit(from: string, context: any, edit: RegistrationReviewEdit) {
+  let value = edit.value
+  if (edit.key === 'city') {
+    const lower = value.trim().toLowerCase()
+    let resolved: string | null = null
+    if (lower === 'remote' || lower === '*' || lower === 'nationwide' || lower === 'whole country' || lower === 'online' || lower === 'countrywide') {
+      resolved = 'remote'
+    } else {
+      resolved = await findCityLearned(value)
+    }
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        from,
+        `⚠️ I didn't recognise "${value.trim().slice(0, 60)}" as a city or town.\n\nReply with a valid city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`
+      )
+      return null
+    }
+    value = resolved
+    edit.value = resolved
+  }
   const fields = { ...(context.fields || {}) }
-  fields[edit.key] = { value: edit.value, confidence: 1, status: 'suggested' }
+  fields[edit.key] = { value, confidence: 1, status: 'suggested' }
   if (edit.key === 'category') fields.requested_category = fields[edit.key]
   const listing = buildRegistrationListing(fields, context.onBehalfOf)
   await updateConversationContext(from, { fields, listing })
@@ -2271,7 +2290,9 @@ async function handleRegistrationReviewText(from: string, text: string, state: a
   if (step === 'final_review' && /^(?:edit\s+)?password\s*:/i.test(text)) return false
   const edit = parseRegistrationReviewEdit(text)
   if (!edit) return false
-  const { fields, listing } = await applyRegistrationReviewEdit(from, context, edit)
+  const result = await applyRegistrationReviewEdit(from, context, edit)
+  if (!result) return true
+  const { fields, listing } = result
   await sendRegistrationReview(
     from,
     { ...context, fields, listing },
@@ -3447,7 +3468,7 @@ async function handleOrderPhotoReply(
     return
   }
   if (!mediaRateOk(from)) {
-    await sendWhatsAppMessage(from, `You can send at most 10 photos per hour. Try again a little later, or upload them in your portal: ${SITE_URL}/login`, mediaMsgId)
+    await sendWhatsAppMessage(from, `You can send at most 30 photos per hour. Try again a little later, or upload them in your portal: ${SITE_URL}/login`, mediaMsgId)
     return
   }
   void markRead(mediaMsgId, true).catch(() => {})
@@ -3722,7 +3743,7 @@ async function handleBotMedia(
   if (!mediaRateOk(from)) {
     await sendWhatsAppMessage(
       from,
-      `You can send at most 10 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
+      `You can send at most 30 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
       mediaMsgId
     )
     return

@@ -10,10 +10,12 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024
 // this so the request stays inside the inline limit.
 const MAX_ANALYZE_BYTES = 13 * 1024 * 1024
 
-// ── Rate limit: 5 AI media recognitions per phone per hour ───────────────
-// More room for a retry when a photo is blurry. Registration business-card
-// reads run before this check and are governed by the shared AI budget.
-const RATE_LIMIT = 10
+// ── Rate limit: AI media recognitions per phone per hour ───────────────
+// Raised from 10 to 30 so a seller stocking their shop shelf (or a customer
+// sending several product photos) is not blocked mid-upload. Registration
+// business-card reads run before this check and are governed by the shared AI
+// budget.
+const RATE_LIMIT = 30
 const RATE_WINDOW_MS = 60 * 60 * 1000
 const rateBuckets = new Map<string, number[]>()
 
