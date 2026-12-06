@@ -8334,8 +8334,29 @@ async function handleAction(from: string, session: ChatSession | null, action: s
         return
       }
       // Image-first: ask for the business card first and read the owner number
-      // off it. Typing the number is still possible via "Skip and enter manually".
-      await startImageFirstRegister(from, { anotherBusiness: true })
+      // off it. Inlined (not via startImageFirstRegister) so the admin's
+      // self/other choice screen can never re-trigger and loop.
+      await clearSession(from)
+      await clearConversationState(from)
+      const saved = await setConversationState(from, 'REGISTRATION_AWAITING_IMAGE', {
+        step: 'choose_material',
+        approvedPlan: 'trial',
+        trialRequested: true,
+        anotherBusiness: true,
+      })
+      if (!saved) {
+        await sendWhatsAppMessage(from, '⚠️ Something went wrong starting registration. Please send *register* again.')
+        return
+      }
+      await sendInteractiveButtons(
+        from,
+        "🏪 *Let's get this business listed!*\n\n" +
+          'Send the business card, flyer, banner or advert and our AI will read the details (including the owner number), or skip and enter them manually.',
+        [
+          { id: 'reg_upload', title: '📷 Send a picture' },
+          { id: 'reg_skip', title: 'Skip and enter manually' },
+        ]
+      )
       return
     }
     // ── Interactive category tree ─────────────────────────────────────
