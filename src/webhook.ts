@@ -10995,6 +10995,38 @@ export async function GET(request: Request) {
   return new Response('Verification failed', { status: 403 })
 }
 
+/** Close-spelling tolerance for single-word commands. Returns the canonical
+ * command when the input is within edit distance 2, otherwise the input. */
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0
+  if (!a.length) return b.length
+  if (!b.length) return a.length
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    let cur = [i]
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+    }
+    prev = cur
+  }
+  return prev[b.length]
+}
+const SPELL_COMMANDS = ['register', 'cancel', 'end', 'stop', 'help', 'menu']
+function spellCorrectCommand(input: string): string {
+  const t = input.trim().toLowerCase()
+  if (!t || t.includes(' ')) return input
+  // Only correct reasonably short, single-token inputs.
+  if (t.length < 4 || t.length > 12) return input
+  let best = ''
+  let bestDist = 3
+  for (const c of SPELL_COMMANDS) {
+    const d = levenshtein(t, c)
+    if (d < bestDist) { bestDist = d; best = c }
+  }
+  return best && bestDist <= 2 ? best : input
+}
+
 export async function POST(request: Request) {
   try {
     const rawBody = await request.text()
@@ -11138,7 +11170,8 @@ export async function POST(request: Request) {
         // message looks like a first hello.
         const wasKnown = await hasSeenContact(from)
         const lowerNorm = lower.replace(/[\[\]]/g, '').trim().replace(/\s+/g, ' ')
-        if (lowerNorm === 'cancel' || lowerNorm === 'end' || lowerNorm === 'stop') {
+        const cmdNorm = spellCorrectCommand(lowerNorm)
+        if (cmdNorm === 'cancel' || cmdNorm === 'end' || cmdNorm === 'stop') {
           if (lowerNorm === 'stop') await markBotContactOptOut(from)
           await clearSession(from)
           await clearConversationState(from)
@@ -11147,9 +11180,9 @@ export async function POST(request: Request) {
             : '❌ Cancelled. Send *register* to start a new listing, or *help* for options.')
           continue
         }
-        if (lowerNorm === 'register' || lowerNorm === 'register business' || lowerNorm === 'register company' ||
-            lowerNorm === 'register another' || lowerNorm === 'register another business' ||
-            lowerNorm === 'register another company' || lowerNorm === 'register another listing') {
+        if (cmdNorm === 'register' || cmdNorm === 'register business' || cmdNorm === 'register company' ||
+            cmdNorm === 'register another' || cmdNorm === 'register another business' ||
+            cmdNorm === 'register another company' || cmdNorm === 'register another listing') {
           await clearSession(from)
           await clearConversationState(from)
           await startImageFirstRegister(from)
