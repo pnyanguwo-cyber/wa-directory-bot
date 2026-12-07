@@ -27,6 +27,10 @@ export interface ChatSessionData {
   address?: string
   // Optional email captured from a pasted paragraph/card. Never asked for.
   email?: string
+  // Separate calls/hotline number captured during registration. It belongs to
+  // the same owner as the WhatsApp number, so shelf photos and edits from it
+  // must resolve to this listing too.
+  calls?: string
   phone_type?: 'whatsapp' | 'voice'
   price_range?: string
   whole_country?: boolean

@@ -66,7 +66,7 @@ import { getBotSetting, setBotSetting } from '@wa-directory/shared'
 import { getAiLimitStatus, renderAiLimitNotice } from '@wa-directory/shared'
 import { createListing } from '@wa-directory/shared'
 import { uploadLogoImage } from '@wa-directory/shared'
-import { fetchWhatsAppMedia, perceiveMedia, mediaRateOk, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
+import {   fetchWhatsAppMedia, perceiveMedia, mediaRateOk, resetMediaRateLimit, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
 import { renderSocialReply } from '../lib/social-intent.js'
 import { classifyOffTopic, renderOffTopicReply } from '../lib/off-topic.js'
 import { isSupportRequest } from '../lib/support-intent.js'
@@ -371,12 +371,15 @@ const CANCEL_TEXT =
 // Extra admin numbers live in bot_settings.admin_allowlist (JSON array).
 // The env ADMIN_WHATSAPP number is always the undeletable owner.
 export async function adminNumbers(): Promise<string[]> {
-  const root = digitsOnly(ADMIN_WHATSAPP || '')
+  // The portal stores whatever format the admin typed (077…, +263…, 263…).
+  // Normalise every entry to the same 263… identity the bot receives from
+  // WhatsApp, otherwise a portal-added admin looks like a stranger.
+  const root = normalizeOwnerPhone(ADMIN_WHATSAPP || '')
   const raw = await getBotSetting('admin_allowlist')
   let extras: string[] = []
   try {
     const parsed = JSON.parse(raw || '[]')
-    if (Array.isArray(parsed)) extras = parsed.map(x => digitsOnly(String(x))).filter(Boolean)
+    if (Array.isArray(parsed)) extras = parsed.map(x => normalizeOwnerPhone(String(x))).filter(Boolean)
   } catch {
     extras = []
   }
@@ -384,7 +387,7 @@ export async function adminNumbers(): Promise<string[]> {
 }
 
 async function isBotAdmin(from: string): Promise<boolean> {
-  return (await adminNumbers()).includes(digitsOnly(from))
+  return (await adminNumbers()).includes(normalizeOwnerPhone(from))
 }
 
 function fmtAdminNumber(n: string): string {
@@ -1919,6 +1922,26 @@ async function resumePaused(from: string, session: ChatSession | null): Promise<
 // Kept as a local alias: every registration call site already uses this name.
 const normalizeRegistrationOwner = normalizeOwnerPhone
 
+/** A plain, readable Harare timestamp for messages, e.g. "7 Dec 2026, 11:04". */
+function formatHarareDateTime(value: string | null | undefined): string {
+  if (!value) return 'time not available'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return 'time not available'
+  const day = date.toLocaleDateString('en-GB', {
+    timeZone: 'Africa/Harare',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })
+  const time = date.toLocaleTimeString('en-GB', {
+    timeZone: 'Africa/Harare',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+  return `${day}, ${time}`
+}
+
 // The image intake + review card live in src/registration-intake.ts.
 const registrationIntake = createRegistrationIntake({
   sendText: (to, body) => sendWhatsAppMessage(to, body),
@@ -1962,13 +1985,14 @@ async function startImageFirstRegister(
     : normalizeRegistrationOwner(opts.onBehalfOf || '') ||
       (typeof prior?.onBehalfOf === 'string' ? normalizeRegistrationOwner(prior.onBehalfOf) : '')
   const asSelf = opts.asSelf === true || (!owner && prior?.regForSelf === true)
+  const fromAdmin = await isBotAdmin(from)
   const fromAgent = await isAgent(from)
 
   // An admin starting a registration chooses whose business it is first.
   // Skip the choice when the admin already picked self/another (or an agent
   // flow already set anotherBusiness), otherwise tapping "Another business"
   // loops back to this screen.
-  if (!owner && !asSelf && !opts.anotherBusiness && (await isBotAdmin(from))) {
+  if (!owner && !asSelf && !opts.anotherBusiness && fromAdmin) {
     await showAdminRegistrationChoice(from)
     return
   }
@@ -1985,6 +2009,7 @@ async function startImageFirstRegister(
       approvedPlan: 'trial',
       trialRequested: true,
       anotherBusiness: true,
+      trustedRegistrar: true,
       ...(asSelf ? { regForSelf: true } : {}),
     })
     if (!saved) {
@@ -2017,6 +2042,7 @@ async function startImageFirstRegister(
       : {}),
     ...(asSelf ? { regForSelf: true } : {}),
     ...(opts.anotherBusiness ? { anotherBusiness: true } : {}),
+    ...((fromAdmin || fromAgent) && !asSelf ? { trustedRegistrar: true } : {}),
   })
   console.log('[reg] setConversationState REGISTRATION_AWAITING_IMAGE saved=', saved, 'owner=', owner, 'from=', from)
   if (!saved) {
@@ -2271,13 +2297,25 @@ async function runRegistrationAction(from: string, action: string, context: any)
   const listingPhone = normalizeRegistrationOwner(
     registrationField(context?.fields, 'phone') || owner
   )
-  const existing = publishing && listingPhone ? await findBusinessesByPhone(listingPhone) : []
+  const calls = registrationField(context?.fields, 'calls')
+  // An admin/agent registering for someone else hands the listing over to the
+  // primary number entered for that business. `calls` is the card number when
+  // the flow had been treating it as secondary; otherwise the entered phone is
+  // already the owner.
+  const handoverPhone =
+    context?.trustedRegistrar || context?.anotherBusiness
+      ? normalizeRegistrationOwner(calls || registrationField(context?.fields, 'phone'))
+      : ''
+  // The number the listing will ultimately belong to: the entered owner for a
+  // trusted registrar, otherwise the card/typed phone.
+  const ownershipPhone = handoverPhone || listingPhone
+  const existing = publishing && ownershipPhone ? await findBusinessesByPhone(ownershipPhone) : []
 
   // Only the owner may hold two listings on one number. An agent (or an admin)
   // adding for someone is refused, and so is a person keying in a number that
   // is not their own.
   if (publishing && existing.length) {
-    const senderOwnsNumber = normalizeRegistrationOwner(from) === listingPhone
+    const senderOwnsNumber = normalizeRegistrationOwner(from) === ownershipPhone
     if (owner || !senderOwnsNumber) {
       await sendInteractiveButtons(
         from,
@@ -2301,11 +2339,65 @@ async function runRegistrationAction(from: string, action: string, context: any)
     }
   }
 
-  await handleRegistrationMessage(from, action, context)
+  // The shared registration flow normally carries the calls number into
+  // createListing. Keep it on the draft as well, and repair the row after
+  // publishing, so a version skew can never silently drop a second owner
+  // number again. Without this, the owner's calls number looks like a stranger
+  // and their product photos get searched instead of shelved.
+  const publishContext =
+    publishing && (calls || handoverPhone)
+      ? {
+          ...context,
+          listing: {
+            ...(context?.listing || {}),
+            ...(handoverPhone ? { phone: handoverPhone } : {}),
+            ...(calls ? { calls } : {}),
+          },
+        }
+      : context
+  await handleRegistrationMessage(from, action, publishContext)
+  const ownerIsMobile = /^2637[123789]\d{7}$/.test(handoverPhone || listingPhone)
+  if (publishing && (calls || handoverPhone || ownerIsMobile)) {
+    const after = await getConversationState(from)
+    const businessId = typeof after?.context?.businessId === 'string' ? after.context.businessId : ''
+    if (businessId) {
+      const patch: Record<string, unknown> = {}
+      const callDigits = digitsOnly(calls)
+      if (handoverPhone) {
+        // The business's primary WhatsApp identity is the number the trusted
+        // registrar entered for it, not the admin/agent's own number. A
+        // landline stays a call-only number: never give it a wa.me link.
+        const mobile = /^2637[123789]\d{7}$/.test(handoverPhone)
+        patch.phone = handoverPhone
+        patch.country_code = '+263'
+        patch.phone_type = mobile ? 'whatsapp' : 'voice'
+        patch.whatsapp_link = mobile
+          ? `https://wa.me/${handoverPhone}?text=Hi%2C%20I%20found%20you%20on%20WA%20Directory`
+          : null
+        // One mobile number is both the WhatsApp line and the calls line
+        // unless a separate calls number was entered.
+        patch.voice_phone = callDigits && callDigits !== handoverPhone
+          ? callDigits
+          : mobile
+            ? handoverPhone
+            : null
+      } else if (callDigits) {
+        patch.voice_phone = callDigits
+      } else if (ownerIsMobile && listingPhone) {
+        // A single mobile number serves WhatsApp and calls.
+        patch.voice_phone = listingPhone
+      }
+      const { error } = await getSupabase()
+        .from('businesses')
+        .update(patch)
+        .eq('id', businessId)
+      if (error) console.error('[registration] could not save owner/calls number:', error.message)
+    }
+  }
   if (owner && publishing) {
     await sendAdminRegistrationSummary(from, owner)
-  } else if (!owner && publishing && existing.length && listingPhone) {
-    await notifyOwnerDuplicateListing(from, listingPhone, existing)
+  } else if (!owner && publishing && existing.length && ownershipPhone) {
+    await notifyOwnerDuplicateListing(from, ownershipPhone, existing)
   }
 }
 
@@ -2645,22 +2737,38 @@ async function findActiveListingsForPhone(phone: string): Promise<ShelfBiz[]> {
   // made an owner's product photo fall through to search. To be safe we
   // normalise to the last 9 digits (the national significant number) and
   // compare against every business row in memory.
+  //
+  // A listing has two owner numbers: the WhatsApp number that registered it
+  // (`phone`) and the separate calls/hotline number saved during registration
+  // (`voice_phone`). Both must count as the owner. The old lookup checked only
+  // `phone`, so a client messaging from the calls number was treated as a
+  // buyer and their product photos went to search.
   const digits = (phone || '').replace(/\D/g, '')
   const tail = digits.length >= 9 ? digits.slice(-9) : digits
   if (!tail) return []
   console.log('[shelf] findActiveListingsForPhone input=', phone, 'tail=', tail)
   try {
-    const { data } = await getSupabase()
-      .from('businesses')
-      .select('id, name, slug, category, phone, payment_status, verified')
-      .order('created_at', { ascending: false })
-      .limit(500)
-    const rows = (data as Array<{ id: string; name: string; slug: string | null; category: string[] | null; phone: string | null; payment_status: string | null; verified: boolean | null }>) || []
+    const rows: Array<{ id: string; name: string; slug: string | null; category: string[] | null; phone: string | null; voice_phone: string | null; payment_status: string | null; verified: boolean | null }> = []
+    // Page through the whole directory. A fixed 500-row window silently missed
+    // older verified listings once the directory grew, which is the other way
+    // an owner's photo could fall through to buyer search.
+    for (let start = 0; ; start += 1000) {
+      const { data, error } = await getSupabase()
+        .from('businesses')
+        .select('id, name, slug, category, phone, voice_phone, payment_status, verified')
+        .order('created_at', { ascending: false })
+        .range(start, start + 999)
+      if (error) return []
+      rows.push(...((data || []) as typeof rows))
+      if (!data || data.length < 1000) break
+    }
     return rows.filter(r => {
       if ((r.category || []).includes('Personal Contact')) return false
       const rowDigits = (r.phone || '').replace(/\D/g, '')
       const rowTail = rowDigits.length >= 9 ? rowDigits.slice(-9) : rowDigits
-      if (rowTail !== tail) return false
+      const voiceDigits = (r.voice_phone || '').replace(/\D/g, '')
+      const voiceTail = voiceDigits.length >= 9 ? voiceDigits.slice(-9) : voiceDigits
+      if (rowTail !== tail && voiceTail !== tail) return false
       const status = String(r.payment_status || '').toLowerCase()
       if (status === 'active' || status === 'trial') return true
       if (r.verified === true) return true
@@ -3455,7 +3563,7 @@ async function attachOrderPhoto(
     await sendWhatsAppMessage(from, '📸 That is all 3 photos for this order. Tap ✅ Send order when ready.', mediaMsgId)
     return
   }
-  if (!mediaRateOk(from)) {
+  if (!(await mediaRateOk(from))) {
     await sendWhatsAppMessage(
       from,
       'You can send at most 3 photos per hour. Tap ✅ Send order to continue.',
@@ -3502,7 +3610,7 @@ async function handleOrderPhotoReply(
     await sendWhatsAppMessage(from, 'That photo request has expired. Send *menu* to keep going.', mediaMsgId)
     return
   }
-  if (!mediaRateOk(from)) {
+  if (!(await mediaRateOk(from))) {
     await sendWhatsAppMessage(from, `You can send at most 30 photos per hour. Try again a little later, or upload them in your portal: ${SITE_URL}/login`, mediaMsgId)
     return
   }
@@ -3663,6 +3771,14 @@ async function handleBotMedia(
         ...registrationOwnerContext(convState.context),
       })
     }
+    if (!(await mediaRateOk(from))) {
+      await sendWhatsAppMessage(
+        from,
+        `You can send at most 30 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
+        mediaMsgId
+      )
+      return
+    }
     const media = await fetchWhatsAppMedia(mediaId)
     if (media) {
       console.log(`[bot-media] registration photo routed to extraction (${from})`)
@@ -3693,6 +3809,14 @@ async function handleBotMedia(
       session.step === 'item_batch' ||
       session.step === 'item_photo')
   if (!forceSearch && kind === 'image' && !flowInProgress) {
+    if (!(await mediaRateOk(from))) {
+      await sendWhatsAppMessage(
+        from,
+        `You can send at most 30 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
+        mediaMsgId
+      )
+      return
+    }
     const bizList = await findActiveListingsForPhone(from)
     console.log('[shelf] owner=', from, 'matchedShops=', bizList.map(b => b.name + ':' + b.id).join(','))
     if (bizList.length > 0) {
@@ -3704,34 +3828,6 @@ async function handleBotMedia(
         await saveSession(from, 'owner_photo_choice', { ...existing, pendingOwnerMedia: arr, lastPhotoAt: Date.now() } as ChatSessionData)
         await sendWhatsAppMessage(from, '📷 Added to the pending set (' + arr.length + ' photos). Use the buttons above to decide.', mediaMsgId)
         return
-      }
-
-      await ownerPhotoFlight(from, 1)
-      let counted = true
-      const closeBurst = async (token: string) => {
-        if (!counted) return
-        counted = false
-        const left = await ownerPhotoFlight(from, -1)
-        if (left > 0) return
-        await new Promise<void>(r => setTimeout(r, 5000))
-        if ((await ownerPhotoFlight(from, 0)) > 0) return
-        const snap = await getSession(from).catch(() => null)
-        const now = snap?.data
-        if (!now || now.choicePrompted || snap?.step !== 'owner_photo_choice') return
-        if (now.batchToken !== token) return
-        const arr = Array.isArray(now.pendingOwnerMedia) ? now.pendingOwnerMedia : (now.pendingOwnerMedia ? [now.pendingOwnerMedia] : [])
-        await saveSession(from, 'owner_photo_choice', { ...now, choicePrompted: true } as ChatSessionData)
-        const count = arr.length || 1
-        const lastMsgId = (arr[arr.length - 1] && arr[arr.length - 1].messageId) || mediaMsgId
-        await sendInteractiveButtons(
-          from,
-          '📷 *' + count + ' photo' + (count > 1 ? 's' : '') + ' received*\n\nAdd to your shop shelf, or search the directory for ' + (count > 1 ? 'them' : 'it') + '?',
-          [
-            { id: 'owner_photo_shelf', title: '🧺 Add to shop' },
-            { id: 'owner_photo_search', title: '🔍 Search item' },
-          ],
-          lastMsgId
-        )
       }
 
       try {
@@ -3763,19 +3859,30 @@ async function handleBotMedia(
 
         if (outcome.kind === 'appended') {
           await sendWhatsAppMessage(from, '📷 Added to the pending set (' + outcome.count + ' photos). Use the buttons above to decide.', mediaMsgId)
-          counted = false
-          await ownerPhotoFlight(from, -1).catch(() => {})
           return
         }
-        await closeBurst(outcome.token)
+        // Acknowledge immediately so a burst of photos is never silent. The
+        // Add/Search choice is finalised when the owner replies *done*.
+        const snap = await getSession(from).catch(() => null)
+        const pendingMedia = Array.isArray(snap?.data?.pendingOwnerMedia)
+          ? snap.data.pendingOwnerMedia
+          : snap?.data?.pendingOwnerMedia
+            ? [snap.data.pendingOwnerMedia]
+            : []
+        await sendInteractiveButtons(
+          from,
+          `📷 (${pendingMedia.length || 1}) Photos received so far). Send more photos if you have or tap done`,
+          [{ id: 'owner_photo_done', title: 'Done' }],
+          mediaMsgId
+        )
       } finally {
-        if (counted) await ownerPhotoFlight(from, -1).catch(() => {})
+        // no-op: flight counter no longer drives this flow
       }
       return
     }
   }
 
-  if (!mediaRateOk(from)) {
+  if (!(await mediaRateOk(from))) {
     await sendWhatsAppMessage(
       from,
       `You can send at most 30 voice or photo tries per hour to keep things quick. Send it as text and I keep working, or upload them in your portal: ${SITE_URL}/login`,
@@ -6109,7 +6216,17 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
       await sendWhatsAppMessage(from, 'Usage: *reset 263771234567* (then confirm)')
       return true
     }
-    const variants = [num, `+${num}`]
+    // Normalise to the international form Meta uses as `from`, plus the local
+    // spelling, so DB rows and rate-limit buckets are actually cleared.
+    const variantsSet = new Set<string>([num, `+${num}`])
+    if (num.startsWith('263')) {
+      variantsSet.add(`0${num.slice(3)}`)
+      variantsSet.add(`+0${num.slice(3)}`)
+    } else if (num.startsWith('0')) {
+      variantsSet.add(`263${num.slice(1)}`)
+      variantsSet.add(`+263${num.slice(1)}`)
+    }
+    const variants = [...variantsSet]
     const tables = ['bot_contacts', 'chat_sessions', 'conversation_state', 'bot_messages', 'bot_searches']
     if (!confirmed) {
       const counts: string[] = []
@@ -6143,9 +6260,13 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         .in('phone', variants)
       removed.push(`${table}: ${error ? 'failed' : count ?? 0}`)
     }
+    // A reset should also wipe the stored media rate limit so the user gets a
+    // fresh allowance instead of carrying the old one forward.
+    await Promise.all(variants.map(v => resetMediaRateLimit(v)))
+    await resetMediaRateLimit(num)
     await sendWhatsAppMessage(
       from,
-      `🧹 *+${num} reset*\n${removed.join(' · ')}\nThey will be treated as a first-time user on their next message.`
+      `🧹 *+${num} reset*\n${removed.join(' · ')}\nUpload rate limit refreshed. They will be treated as a first-time user on their next message.`
     )
     return true
   }
@@ -6925,18 +7046,37 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
   if (lower === 'pending') {
     const bus = await listUnverifiedBusinesses(10)
     if (!bus.length) {
-      await sendWhatsAppMessage(from, 'No unverified businesses right now. ✅')
+      await sendWhatsAppMessage(from, '✅ *All caught up*\n\nNo listings are waiting for approval.')
       return true
     }
     await saveSession(from, 'admin_pending', { pendingBiz: bus.map(b => b.id) } as ChatSessionData)
-    const lines = ['🕵️ *Unverified businesses*', '']
+    const lines = [
+      '⏳ *Listings waiting for approval*',
+      '',
+      bus.length === 1
+        ? '1 business is waiting. Review it below.'
+        : `${bus.length} businesses are waiting. Review them below.`,
+      '',
+    ]
     bus.forEach((b, i) => {
-      lines.push(`${i + 1}. ${b.name} · ${(b.city || '-').toUpperCase()} · ${fmtHarare(b.created_at, true)}${b.phone ? ` · +${digitsOnly(b.phone)}` : ''}`)
+      const international = normalizeOwnerPhone(b.phone || '')
+      lines.push(`*${i + 1}. ${b.name}*`)
+      lines.push(`📍 ${b.city || 'City not given'}`)
+      lines.push(`🕓 Submitted: ${formatHarareDateTime(b.created_at)}`)
+      if (international) lines.push(`📞 ${formatPhone(international)}`)
+      lines.push('')
     })
     lines.push(
+      '*How to decide*',
+      'Reply with the number shown above:',
       '',
-      'Reply *1* to approve (90-day trial if the owner asked for one, else 30 days), *trial 1* to start the free trial, *verify 1 90* for custom days, or *unverify 1*.',
-      'Or skip the list: *verify Diamond tradings* / *trial Diamond tradings* matches by name (typo-friendly).'
+      '• *1* — approve it now',
+      '• *trial 1* — start a 90-day free trial',
+      '• *verify 1 90* — approve it for 90 days',
+      '• *unverify 1* — send it back for changes',
+      '',
+      'Nothing is charged here. You can also use the business name:',
+      '*verify Tamai Zimbabwe*'
     )
     await sendWhatsAppMessage(from, lines.join('\n'))
     return true
@@ -7763,6 +7903,7 @@ async function handleAction(from: string, session: ChatSession | null, action: s
       source: ctx.pendingSource || 'fast_card',
       onBehalfOf: chosen,
       anotherBusiness: true,
+      trustedRegistrar: true,
       candidateOwnerPhones: candidates,
     })
     return
@@ -8375,6 +8516,7 @@ async function handleAction(from: string, session: ChatSession | null, action: s
         approvedPlan: 'trial',
         trialRequested: true,
         anotherBusiness: true,
+        trustedRegistrar: true,
       })
       if (!saved) {
         await sendWhatsAppMessage(from, '⚠️ Something went wrong starting registration. Please send *register* again.')
@@ -10702,6 +10844,16 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
     catalogLink: typeof data.list?.catalog === 'string' ? data.list.catalog : undefined,
     address: typeof data.address === 'string' ? data.address : undefined,
     phoneType: data.phone_type === 'voice' ? 'voice' : 'whatsapp',
+    // The number printed as “Calls” during registration is a real owner
+    // number. Persisting it is what lets a later message from that number
+    // reach the same shop instead of falling through to buyer search. When
+    // the listing has only one number and it is a mobile, that same number
+    // serves both WhatsApp and calls.
+    voicePhone: typeof data.calls === 'string' && data.calls
+      ? data.calls
+      : data.phone_type !== 'voice' && /^2637[123789]\d{7}$/.test(normalizeOwnerPhone(data.phone || ''))
+        ? normalizeOwnerPhone(data.phone || '')
+        : undefined,
     logoUrl: typeof data.list?.logo === 'string' ? data.list.logo : undefined,
     generateSite: true,
     notify: false,
@@ -11425,6 +11577,38 @@ export async function POST(request: Request) {
             }
           }
           // Admins fall through: their phone works as a normal user too.
+        }
+
+        // ── Owner photo choice: finish collecting with *done* ───────────
+        const ownerPhotoDone =
+          session?.step === 'owner_photo_choice' &&
+          !session?.data?.choicePrompted &&
+          (/^done$/i.test((text || '').trim()) || action === 'owner_photo_done')
+        if (ownerPhotoDone) {
+          const current = await getSession(from)
+          const rawPending = current?.data?.pendingOwnerMedia
+          const pendingList = Array.isArray(rawPending)
+            ? rawPending
+            : rawPending?.id
+              ? [rawPending]
+              : []
+          if (!pendingList.length) {
+            await sendWhatsAppMessage(from, 'No photos waiting. Send a photo first.', msgId)
+            continue
+          }
+          await saveSession(from, 'owner_photo_choice', { ...(current?.data || {}), choicePrompted: true } as ChatSessionData)
+          const count = pendingList.length
+          const lastMsgId = (pendingList[pendingList.length - 1] && pendingList[pendingList.length - 1].messageId) || msgId
+          await sendInteractiveButtons(
+            from,
+            '📷 *' + count + ' photo' + (count > 1 ? 's' : '') + ' received*\n\nAdd to your shop shelf, or search the directory for ' + (count > 1 ? 'them' : 'it') + '?',
+            [
+              { id: 'owner_photo_shelf', title: '🧺 Add to shop' },
+              { id: 'owner_photo_search', title: '🔍 Search item' },
+            ],
+            lastMsgId
+          )
+          continue
         }
 
         // ── Supplier's counter-price on a confirmed order ───────────────

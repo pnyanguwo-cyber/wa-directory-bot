@@ -107,6 +107,7 @@ export function registrationOwnerContext(context: any): {
   onBehalfOf?: string
   regForSelf?: boolean
   anotherBusiness?: boolean
+  trustedRegistrar?: boolean
 } {
   const owner =
     typeof context?.onBehalfOf === 'string' ? normalizeOwnerPhone(context.onBehalfOf) : ''
@@ -114,6 +115,7 @@ export function registrationOwnerContext(context: any): {
     ...(owner ? { onBehalfOf: owner } : {}),
     ...(context?.regForSelf === true ? { regForSelf: true } : {}),
     ...(context?.anotherBusiness === true ? { anotherBusiness: true } : {}),
+    ...(context?.trustedRegistrar === true ? { trustedRegistrar: true } : {}),
   }
 }
 
@@ -174,6 +176,7 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       onBehalfOf?: string
       regForSelf?: boolean
       anotherBusiness?: boolean
+      trustedRegistrar?: boolean
       candidateOwnerPhones?: string[]
     }
   ): Promise<void> => {
@@ -189,7 +192,12 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
     // when explicitly in another-business mode, so self-registrations keep
     // using the sender's own number.
     let resolvedOnBehalfOf = opts.onBehalfOf || ''
-    if (!resolvedOnBehalfOf && opts.anotherBusiness && cardPhone) {
+    // An admin/agent is a trusted registrar: when they add a business and the
+    // card/manual entry names its primary number, hand the listing to that
+    // number. It should not stay owned by the admin/agent who happened to send
+    // the registration. A deliberate "My business" choice (regForSelf) is the
+    // one exception, so an admin can still register their own second listing.
+    if (!resolvedOnBehalfOf && (opts.anotherBusiness || (opts.trustedRegistrar && !opts.regForSelf)) && cardPhone) {
       resolvedOnBehalfOf = cardPhone
     }
     const ownerNumber =
@@ -263,6 +271,7 @@ export function createRegistrationIntake(deps: RegistrationIntakeDeps) {
       ...(resolvedOnBehalfOf ? { onBehalfOf: normalizeOwnerPhone(resolvedOnBehalfOf) } : {}),
       ...(opts.regForSelf ? { regForSelf: true } : {}),
       ...(opts.anotherBusiness ? { anotherBusiness: true } : {}),
+      ...(opts.trustedRegistrar ? { trustedRegistrar: true } : {}),
     }
 
     if (missing.length) {

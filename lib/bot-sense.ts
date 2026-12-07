@@ -1,4 +1,4 @@
-﻿import { callGeminiParts, type GeminiPart } from '@wa-directory/shared'
+﻿import { callGeminiParts, type GeminiPart, getBotSetting, setBotSetting } from '@wa-directory/shared'
 
 // Bot perception: download a WhatsApp voice note or photo, then have Gemini
 // turn it into a search query or, mid-registration, form fields. Best-effort
@@ -15,19 +15,69 @@ const MAX_ANALYZE_BYTES = 13 * 1024 * 1024
 // sending several product photos) is not blocked mid-upload. Registration
 // business-card reads run before this check and are governed by the shared AI
 // budget.
+//
+// Stored in bot_settings (one row per phone) instead of an in-memory Map so
+// the limit survives across serverless instances and can be cleared by the
+// admin `reset` command.
 const RATE_LIMIT = 30
 const RATE_WINDOW_MS = 60 * 60 * 1000
-const rateBuckets = new Map<string, number[]>()
 
-export function mediaRateOk(phone: string): boolean {
+function normalizeRatePhone(phone: string): string {
+  const digits = String(phone || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('263')) return digits
+  if (digits.startsWith('0')) return '263' + digits.slice(1)
+  if (digits.length === 9) return '263' + digits
+  return digits
+}
+
+function rateKeys(phone: string): string[] {
+  const keys = new Set<string>()
+  const norm = normalizeRatePhone(phone)
+  if (norm) keys.add(`media_rate:${norm}`)
+  const digits = String(phone || '').replace(/\D/g, '')
+  if (digits) keys.add(`media_rate:${digits}`)
+  if (norm.startsWith('263')) keys.add(`media_rate:0${norm.slice(3)}`)
+  return [...keys]
+}
+
+export async function resetMediaRateLimit(phone: string): Promise<void> {
+  for (const key of rateKeys(phone)) {
+    try {
+      await setBotSetting(key, '[]')
+    } catch {
+      // best-effort
+    }
+  }
+}
+
+export async function mediaRateOk(phone: string): Promise<boolean> {
+  const key = `media_rate:${normalizeRatePhone(phone) || String(phone || '').replace(/\D/g, '')}`
   const now = Date.now()
-  const hits = (rateBuckets.get(phone) || []).filter(t => now - t < RATE_WINDOW_MS)
+  let hits: number[] = []
+  try {
+    const raw = await getBotSetting(key)
+    const parsed = JSON.parse(raw || '[]')
+    if (Array.isArray(parsed)) {
+      hits = parsed.filter((t: unknown) => typeof t === 'number' && now - (t as number) < RATE_WINDOW_MS)
+    }
+  } catch {
+    hits = []
+  }
   if (hits.length >= RATE_LIMIT) {
-    rateBuckets.set(phone, hits)
+    try {
+      await setBotSetting(key, JSON.stringify(hits))
+    } catch {
+      // best-effort
+    }
     return false
   }
   hits.push(now)
-  rateBuckets.set(phone, hits)
+  try {
+    await setBotSetting(key, JSON.stringify(hits))
+  } catch {
+    // best-effort
+  }
   return true
 }
 

@@ -11,12 +11,20 @@ import { getBotSetting, setBotSetting, getSupabase, digitsOnly } from '@wa-direc
 
 const AGENT_KEY = 'agent_allowlist'
 
-/** 0771234567 and +263771234567 both normalise to 263771234567. */
+/** Zimbabwe WhatsApp numbers in every spelling: 0771234567, +263 77 123 4567,
+ * 263771234567 and the bare 9-digit 771234567 all become 263771234567. This
+ * is also what lets portal-entered allowlists match inbound numbers. */
 export function normalizeOwnerPhone(raw: string | null | undefined): string {
   const digits = digitsOnly(raw || '')
   if (!digits) return ''
-  if (digits.startsWith('00')) return digits.slice(2)
+  if (digits.startsWith('00')) return normalizeOwnerPhone(digits.slice(2))
+  if (digits.startsWith('263')) return digits
   if (digits.startsWith('0')) return `263${digits.slice(1)}`
+  // A bare national number: mobiles start 71/72/73/77/78/79, landlines start
+  // with their area code (24 Harare, 29 Bulawayo, 54 Gweru, …). Both are 9
+  // digits and become 263…; landlines stay call-only and are never treated as
+  // WhatsApp owners.
+  if (/^\d{9}$/.test(digits)) return `263${digits}`
   return digits
 }
 
@@ -100,6 +108,7 @@ export type ListedBusiness = {
   name: string
   business_id: string
   phone: string | null
+  voice_phone?: string | null
   category: string[] | null
   created_at: string | null
 }
@@ -119,14 +128,25 @@ export async function findBusinessesByPhone(phone: string): Promise<ListedBusine
   const tail = phoneTail(phone)
   if (!tail) return []
   try {
-    const { data } = await getSupabase()
-      .from('businesses')
-      .select('id, name, business_id, phone, category, created_at')
-      .order('created_at', { ascending: true })
-      .limit(500)
-    return ((data || []) as ListedBusiness[]).filter((row) => {
+    const rows: ListedBusiness[] = []
+    // Page through the whole directory. A fixed 500-row window silently
+    // missed older listings once the directory grew, which made an owner's
+    // number look unregistered to duplicate checks.
+    for (let start = 0; ; start += 1000) {
+      const { data, error } = await getSupabase()
+        .from('businesses')
+        .select('id, name, business_id, phone, voice_phone, category, created_at')
+        .order('created_at', { ascending: true })
+        .range(start, start + 999)
+      if (error) return []
+      rows.push(...((data || []) as ListedBusiness[]))
+      if (!data || data.length < 1000) break
+    }
+    return rows.filter((row) => {
       if ((row.category || []).includes('Personal Contact')) return false
-      return phoneTail(row.phone || '') === tail
+      // A business can be contacted on its WhatsApp number or the separate
+      // calls/hotline captured during registration. Both identify the owner.
+      return phoneTail(row.phone || '') === tail || phoneTail(row.voice_phone || '') === tail
     })
   } catch {
     return []
