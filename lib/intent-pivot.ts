@@ -61,6 +61,7 @@ export const DATA_ENTRY_STEPS = new Set([
   'reg_contact',
   'item_photo',
   'item_pick',
+  'item_batch',
   'need_form',
 ])
 
