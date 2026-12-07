@@ -2290,7 +2290,66 @@ async function notifyOwnerDuplicateListing(
  * second listing on a number the sender does not own, sends the admin
  * hand-over card once publishing succeeded, and reports an owner's repeat
  * listing to the admins. */
+/** Pull a Zimbabwe phone number out of a labelled registration passage.
+ * `label` is matched case-insensitively followed by an optional colon. */
+function extractLabeledRegistrationPhone(text: string, label: string): string {
+  const re = new RegExp(`\\b${label}\\b\\s*:?\\s*([+0-9][+0-9\\s().-]{6,})`, 'i')
+  const m = String(text || '').match(re)
+  if (!m) return ''
+  return normalizeOwnerPhone(m[1])
+}
+
+function extractOwnerPhoneFromRegistrationText(text: string, registrarPhone: string): string {
+  let candidate =
+    extractLabeledRegistrationPhone(text, 'phone') ||
+    extractLabeledRegistrationPhone(text, 'whatsapp') ||
+    extractLabeledRegistrationPhone(text, 'mobile') ||
+    extractLabeledRegistrationPhone(text, 'number')
+  if (candidate) return candidate
+  // Fallback: any Zimbabwe number in the passage that is not the registrar's.
+  const matches = String(text || '').match(/(?:\+?263|0)?\s?[1-9]\d[\d\s-]{7,}/g) || []
+  const registrarNorm = normalizeOwnerPhone(registrarPhone)
+  for (const m of matches) {
+    const n = normalizeOwnerPhone(m)
+    if (n && n !== registrarNorm && n.length >= 11) return n
+  }
+  return ''
+}
+
+function extractCallsPhoneFromRegistrationText(text: string): string {
+  return (
+    extractLabeledRegistrationPhone(text, 'calls') ||
+    extractLabeledRegistrationPhone(text, 'call')
+  )
+}
+
 async function runRegistrationAction(from: string, action: string, context: any) {
+  // A trusted registrar (admin/agent) adding a business for someone else may
+  // paste a whole passage whose "Phone:" line names the owner. The shared
+  // flow deliberately refuses to turn any number in the text into the
+  // WhatsApp owner (correct for self-registration), so recover it here and
+  // hand the listing over to that number instead of leaving it with the
+  // registrar. Only fill fields that are still empty, so a typed answer or
+  // an already-chosen number is never overwritten.
+  const trusted = !!(context?.trustedRegistrar || context?.anotherBusiness)
+  if (trusted) {
+    const fields = { ...(context?.fields || {}) }
+    const hasPhone = !!registrationField(fields, 'phone')
+    const hasCalls = !!registrationField(fields, 'calls')
+    if (!hasPhone) {
+      const extractedPhone = extractOwnerPhoneFromRegistrationText(action, from)
+      if (extractedPhone) {
+        fields.phone = { value: extractedPhone, confidence: 1, status: 'suggested' }
+      }
+    }
+    if (!hasCalls) {
+      const extractedCalls = extractCallsPhoneFromRegistrationText(action)
+      if (extractedCalls) {
+        fields.calls = { value: extractedCalls, confidence: 1, status: 'suggested' }
+      }
+    }
+    context = { ...context, fields }
+  }
   const owner =
     typeof context?.onBehalfOf === 'string' ? normalizeRegistrationOwner(context.onBehalfOf) : ''
   const publishing = /^(?:publish|reg_publish)$/i.test(action.trim())
