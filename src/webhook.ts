@@ -751,15 +751,25 @@ function looksLikeBusinessListing(text: string): boolean {
   const lower = t.toLowerCase()
   const labels = ['name:', 'phone:', 'city:', 'category:', 'categories:', 'bio:', 'description:', 'address:', 'area:', 'website:', 'prices:', 'price:', 'email:']
   const labelHits = labels.filter(l => lower.includes(l)).length
+  // Two or more labelled fields is unambiguous: this is a listing being pasted.
   if (labelHits >= 2) return true
+  // A buyer asking for something is a search, never a listing paste. Starting
+  // registration would hijack their question, so bail out before the
+  // phone/city heuristics.
+  if (/\b(looking for|searching for|where can i|do you have|i need|i want to buy|recommend|anyone know|who sells)\b/i.test(lower)) {
+    return false
+  }
   const hasPhone = /(?:\+?263|0)\s?7\d[\s-]?\d{3}[\s-]?\d{4}/.test(t)
   const hasCity = !!findCity(t)
   const chunks = t.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean)
   const multi = chunks.length >= 3
+  // A number plus a city (or several separated details) reads as a listing.
   if (hasPhone && (hasCity || multi)) return true
-  if (hasPhone && labelHits >= 1) return true
-  if (multi && hasCity && t.length > 60) return true
-  if (/\b(selling|services?|products?|shop|hardware|salon|plumber|electrician|carpenter|tailor|bakery|restaurant|pharmacy|clinic|garage|workshop)\b/i.test(t) && hasCity && t.length > 80) return true
+  // Plain prose only counts when it also talks about a trade: this keeps
+  // ordinary multi-clause messages ("Hi, I'm in Harare, how does this work?")
+  // out of the registration flow.
+  const businessWords = /\b(selling|sell|services?|products?|shop|store|hardware|salon|barber|plumber|electrician|carpenter|tailor|bakery|restaurant|pharmacy|clinic|garage|workshop|supplier|dealer|wholesale|retail|company|enterprise|trading|investments?|transport|logistics|academy|school|consultants?)\b/i.test(lower)
+  if (multi && hasCity && businessWords && t.length > 60) return true
   return false
 }
 
@@ -2573,6 +2583,7 @@ async function tryPublishForm(from: string, session: ChatSession, msgId?: string
     price_range: state.price_range,
     website: state.website,
     address: state.address,
+    email: state.email,
     whatsapp_username: state.username,
     description: state.description,
   }
@@ -10686,6 +10697,8 @@ async function publishBusiness(from: string, session: ChatSession, msgId?: strin
     requestedUsername: data.whatsapp_username || '',
     priceRange: typeof data.price_range === 'string' ? data.price_range : undefined,
     website: typeof data.website === 'string' ? data.website : undefined,
+    // Optional email captured from a pasted paragraph or card — never asked for.
+    email: typeof data.email === 'string' ? data.email : undefined,
     catalogLink: typeof data.list?.catalog === 'string' ? data.list.catalog : undefined,
     address: typeof data.address === 'string' ? data.address : undefined,
     phoneType: data.phone_type === 'voice' ? 'voice' : 'whatsapp',
@@ -11038,14 +11051,19 @@ function spellCorrectCommand(input: string): string {
   const t = input.trim().toLowerCase()
   if (!t || t.includes(' ')) return input
   // Only correct reasonably short, single-token inputs.
-  if (t.length < 4 || t.length > 12) return input
+  if (t.length < 5 || t.length > 12) return input
   let best = ''
-  let bestDist = 3
+  let bestDist = Infinity
   for (const c of SPELL_COMMANDS) {
+    // The first letter must already match. Without this, ordinary words sit
+    // within edit distance 2 of a command ("send"/"and"/"bend" → end,
+    // "held" → help) and would clear the user's session by accident.
+    if (c[0] !== t[0]) continue
     const d = levenshtein(t, c)
-    if (d < bestDist) { bestDist = d; best = c }
+    const allowed = c.length >= 7 ? 2 : 1
+    if (d <= allowed && d < bestDist) { bestDist = d; best = c }
   }
-  return best && bestDist <= 2 ? best : input
+  return best || input
 }
 
 export async function POST(request: Request) {

@@ -19,6 +19,8 @@ export interface ListingFormState {
   website?: string
   catalog?: string
   address?: string
+  // Optional email captured from a pasted paragraph. Never asked for.
+  email?: string
   description?: string
   whole_country?: boolean
   // The owner's own words when the category could not be applied with
@@ -59,6 +61,7 @@ function decideCategory(text: string): { category: string; requested: string; ap
 }
 
 const PHONE_RE = /(?:\+?263|0)\s?7[\d\s.\-]{8,11}(?!\d)/
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i
 const NATION_RE = /(whole country|country ?wide|nation ?wide|everywhere|anywhere|across zimbabwe|all over zimbabwe|entire zimbabwe|\bwhole zimbabwe\b|\bzimbabwe\b)/i
 // Scheme'd/www URLs consume to end of token; bare domains (incl. wa.me catalog
 // links) match the TLD plus an optional /path so "wa.me/c/263…" stays whole.
@@ -95,6 +98,7 @@ const LABELS: { re: RegExp; field: string }[] = [
   { re: /^\s*(?:website|web|site)\b(?:\s*[:\-–]\s*|\s+)(?=\S)/i, field: 'website' },
   { re: /^\s*catalo?g(?:ue)?\b(?:\s*[:\-–]\s*|\s+)(?=\S)/i, field: 'catalog' },
   { re: /^\s*(?:address|located?)\b(?:\s*[:\-–]\s*|\s+)(?=\S)/i, field: 'address' },
+  { re: /^\s*e-?mail\b(?:\s*[:\-–]\s*|\s+)(?=\S)/i, field: 'email' },
   { re: /^\s*(?:username|handle)\s+(?=@)/i, field: 'username' },
   { re: /^\s*(?:username|handle)\s*[:\-–]\s*/i, field: 'username' },
 ]
@@ -182,12 +186,27 @@ function setCtxField(ctx: Ctx, field: string, value: string): boolean {
         return true
       }
       const m = value.match(PHONE_RE)
-      if (!m) return false
+      if (!m) {
+        // A landline/hotline (no Econet/NetOne/Telecel mobile line) is not a
+        // WhatsApp number, but the business may not have one at all: keep it
+        // as a voice listing so it is contained and the admin follows up after
+        // verification. Throwing here left startRegister unhandled.
+        const landline = value.replace(/[^0-9]/g, '')
+        const voiceNat = landline.startsWith('263') ? landline.slice(3) : landline.replace(/^0+/, '')
+        if (voiceNat.length < 6 || voiceNat.length > 12) return false
+        s.phone = `263${voiceNat}`
+        s.phone_type = 'voice'
+        return true
+      }
       const digits = m[0].replace(/[^0-9]/g, '')
       const nat = digits.startsWith('263') ? digits.slice(3) : digits.replace(/^0/, '')
       if (nat.length !== 9 || !nat.startsWith('7')) {
-        // Return a special error flag that the caller can use to show a more helpful message
-        throw new Error('INVALID_ZIM_PHONE')
+        // Non-mobile Zimbabwe number: classify as voice, never reject.
+        const voiceNat = digits.startsWith('263') ? digits.slice(3) : digits.replace(/^0+/, '')
+        if (voiceNat.length < 6 || voiceNat.length > 12) return false
+        s.phone = `263${voiceNat}`
+        s.phone_type = 'voice'
+        return true
       }
       s.phone = `263${nat}`
       s.phone_type = VOICE_RE.test(value) ? 'voice' : 'whatsapp'
@@ -226,6 +245,12 @@ function setCtxField(ctx: Ctx, field: string, value: string): boolean {
       if (!value) return false
       s.address = value.slice(0, 200)
       return true
+    case 'email': {
+      const email = value.match(EMAIL_RE)?.[0]
+      if (!email) return false
+      s.email = email.slice(0, 120)
+      return true
+    }
     case 'username': {
       const h = value.match(USERNAME_RE)?.[1] || value.replace(USERNAME_RE, '').trim().replace(/[^a-zA-Z0-9_]/g, '')
       if (!h) return false
@@ -332,6 +357,13 @@ export function parseListingMessage(
       rem = rem.replace(m[0], ' ').trim()
       void ctx.set('website', trimUrl(m[0]), { onlyIfEmpty: true })
     }
+    // An email written anywhere in the text is captured without being asked
+    // for (and never replaces one already known).
+    const emailFound = rem.match(EMAIL_RE)?.[0]
+    if (emailFound) {
+      rem = rem.replace(emailFound, ' ').trim()
+      void ctx.set('email', emailFound, { onlyIfEmpty: true })
+    }
     const handle = rem.match(USERNAME_RE)?.[1]
     if (handle && rem.replace(USERNAME_RE, '').trim().length <= 3) {
       rem = rem.replace(USERNAME_RE, ' ').trim()
@@ -420,7 +452,7 @@ export function parseListingMessage(
   if (leftover.length) {
     const changedKeys = ([
       'name', 'categories', 'city', 'area', 'phone', 'phone_type',
-      'price_range', 'website', 'address', 'username', 'description',
+      'price_range', 'website', 'address', 'email', 'username', 'description',
       'whole_country',
     ] as (keyof ListingFormState)[]).filter(k =>
       JSON.stringify(base[k] ?? null) !== JSON.stringify((patch as Record<string, unknown>)[k] ?? null)
@@ -517,6 +549,8 @@ function fieldLines(state: ListingFormState, senderPhone: string): string[] {
     'optional - WhatsApp catalog link (wa.me/c/…)'
   )
   push(!!state.address, 'Address', state.address || '', 'optional - street / stand number')
+  // Only shown when the owner gave one: email is never asked for.
+  if (state.email) lines.push(`✅ Email: ${state.email}`)
   return lines
 }
 
@@ -665,6 +699,8 @@ export interface ListingFieldPatch {
   website?: string
   catalog?: string
   address?: string
+  // Optional email captured from a pasted paragraph. Never asked for.
+  email?: string
   description?: string
   whole_country?: boolean
 }
@@ -707,6 +743,7 @@ export function applyListingFields(
   if (patch.website !== undefined) setCtxField(ctx, 'website', patch.website)
   if (patch.catalog !== undefined) setCtxField(ctx, 'catalog', patch.catalog)
   if (patch.address !== undefined) setCtxField(ctx, 'address', patch.address)
+  if (patch.email !== undefined) setCtxField(ctx, 'email', patch.email)
   if (patch.description !== undefined) {
     // Never shrink a description that rules already wrote.
     if (!state.description || patch.description.length > state.description.length) {
@@ -730,7 +767,7 @@ export function needsAIPass(
 ): boolean {
   const changed = ([
     'name', 'categories', 'city', 'area', 'phone', 'phone_type',
-    'price_range', 'website', 'catalog', 'address', 'username',
+    'price_range', 'website', 'catalog', 'address', 'email', 'username',
     'description', 'whole_country',
   ] as (keyof ListingFormState)[]).some(k =>
     JSON.stringify(before[k] ?? null) !== JSON.stringify((after as Record<string, unknown>)[k] ?? null)

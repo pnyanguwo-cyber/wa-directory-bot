@@ -25,6 +25,8 @@ export interface ChatSessionData {
   // the webapp form supports far more fields than the chat flow asks for).
   website?: string
   address?: string
+  // Optional email captured from a pasted paragraph/card. Never asked for.
+  email?: string
   phone_type?: 'whatsapp' | 'voice'
   price_range?: string
   whole_country?: boolean
