@@ -63,7 +63,7 @@ import {
 import { getSupabase } from '@wa-directory/shared'
 import { upsertBotContact, markBotContactOptOut, setBotContactOptIn, hasSeenContact, sweepIdleNudges, getBotContactName } from '../lib/bot-contacts.js'
 import { getBotSetting, setBotSetting } from '@wa-directory/shared'
-import { getAiLimitStatus, renderAiLimitNotice } from '@wa-directory/shared'
+import { getAiLimitStatus, formatTimeLeft, harareClock } from '@wa-directory/shared'
 import { createListing } from '@wa-directory/shared'
 import { uploadLogoImage } from '@wa-directory/shared'
 import {   fetchWhatsAppMedia, perceiveMedia, mediaRateOk, resetMediaRateLimit, recognizeShelfItems, priceFromCaption, stripPriceFromCaption, parseMoney, parseLeadingPrice, type MediaKind, type MediaSense } from '../lib/bot-sense.js'
@@ -347,7 +347,7 @@ async function helpText(from?: string): Promise<string> {
     const agents = await agentNumbers()
     const agentLine =
       agents.length > 0
-        ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add businesses for owners - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
+        ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add their own business or one for an owner - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
         : ''
     return (
       `${rendered}\n\n🛠️ *Admin - command menu* (each command below works as typed too):\n\n` +
@@ -1749,7 +1749,7 @@ async function handleIntentPivot(
         const agents = await agentNumbers()
         const agentLine =
           agents.length > 0
-            ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add businesses for owners - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
+            ? `\n👥 *${agents.length} field agent${agents.length === 1 ? '' : 's'}* can add their own business or one for an owner - *agents* to list, *add agent 0771234567* / *remove agent 0771234567*.`
             : ''
         await say(`${ack}${ack ? '\n' : ''}Admin command menu - choose what you'd like to do 👇`)
         await sendWhatsAppMessage(
@@ -1988,11 +1988,11 @@ async function startImageFirstRegister(
   const fromAdmin = await isBotAdmin(from)
   const fromAgent = await isAgent(from)
 
-  // An admin starting a registration chooses whose business it is first.
-  // Skip the choice when the admin already picked self/another (or an agent
-  // flow already set anotherBusiness), otherwise tapping "Another business"
-  // loops back to this screen.
-  if (!owner && !asSelf && !opts.anotherBusiness && fromAdmin) {
+  // An admin or an agent starting a registration chooses whose business it is
+  // first. Agents get the same two options an admin does: their own business,
+  // or one for an owner. Skip the choice when self/another was already picked,
+  // otherwise tapping "Another business" loops back to this screen.
+  if (!owner && !asSelf && !opts.anotherBusiness && (fromAdmin || fromAgent)) {
     await showAdminRegistrationChoice(from)
     return
   }
@@ -2817,7 +2817,11 @@ async function findActiveListingsForPhone(phone: string): Promise<ShelfBiz[]> {
         .select('id, name, slug, category, phone, voice_phone, payment_status, verified')
         .order('created_at', { ascending: false })
         .range(start, start + 999)
-      if (error) return []
+      if (error) {
+        // Silence here turns an owner's product photo into a buyer search.
+        console.error('[shelf] businesses lookup failed:', error.message)
+        return []
+      }
       rows.push(...((data || []) as typeof rows))
       if (!data || data.length < 1000) break
     }
@@ -5508,11 +5512,18 @@ async function promptOwnerNumber(
 const AGENT_HELP = [
   '👥 *Agent mode*',
   '',
-  'You can add businesses for other people. They keep their own number, portal and customer replies.',
+  'You can add a business - your own, or one for someone else. An owner keeps their own number, portal and customer replies.',
   '',
-  'Send *register* to start. Photographing the business sign is fastest - the AI reads the name, category, phone, town and description.',
+  'Send *register* to start, then choose *My business* or *Another business*. Photographing the sign is fastest - the AI reads the name, category, phone, town and description.',
   'You can also send any photo and choose whether to register it as a business or search the directory for it.',
 ].join('\n')
+
+/** An agent's opening screen: the same self/other choice an admin gets, then
+ * the registration flows. Agents never get approval or search notices. */
+async function sendAgentMenu(from: string): Promise<void> {
+  await sendWhatsAppMessage(from, AGENT_HELP)
+  await showAdminRegistrationChoice(from)
+}
 
 /** A photo from an agent could be a sign to register or an item to find. Ask
  * once and keep the photo, so neither reading happens by accident. */
@@ -5709,17 +5720,26 @@ async function handleAgentTurn(
       )
       return true
     }
+    // The two choices an admin gets. "My business" registers the agent's own
+    // number as the owner; "Another business" asks for the owner's number.
+    if (action === 'reg_for_self') {
+      await startImageFirstRegister(from, { asSelf: true })
+      return true
+    }
+    if (action === 'reg_for_other') {
+      await startImageFirstRegister(from, { anotherBusiness: true })
+      return true
+    }
     if (
       action === 'menu_register' ||
       action === 'reg_business' ||
-      action === 'reg_for_other' ||
       action === 'reg_restart' ||
       action === 'reg_upload' ||
       action === 'reg_skip' ||
       action === 'reg_plan_trial' ||
       action === 'reg_plan_paid'
     ) {
-      await promptOwnerNumber(from, true)
+      await sendAgentMenu(from)
       return true
     }
     if (action === 'reg_duplicate_photo') {
@@ -5742,10 +5762,10 @@ async function handleAgentTurn(
     if (action === 'reg_cancel' || action === 'cancel') {
       await clearSession(from)
       await clearConversationState(from)
-      await sendWhatsAppMessage(from, '✖ Cancelled. Send *register* to add a business for an owner.')
+      await sendWhatsAppMessage(from, '✖ Cancelled. Send *register* to add a business.')
       return true
     }
-    await sendWhatsAppMessage(from, AGENT_HELP)
+    await sendAgentMenu(from)
     return true
   }
 
@@ -5756,22 +5776,24 @@ async function handleAgentTurn(
     return true
   }
 
+  // "register" / "add business" opens the same self/other choice the admin
+  // gets, instead of jumping straight to "whose number is this?".
   if (text && registrationCommand(text)) {
-    await promptOwnerNumber(from, true)
+    await startImageFirstRegister(from)
     return true
   }
   if (text && /^(?:add|list)\s+(?:a\s+)?(?:new\s+)?business$/i.test(text.trim())) {
-    await promptOwnerNumber(from, true)
+    await startImageFirstRegister(from)
     return true
   }
   if (text && /^(?:cancel|stop)$/i.test(text.trim())) {
     await clearSession(from)
     await clearConversationState(from)
-    await sendWhatsAppMessage(from, '✖ Cancelled. Send *register* to add a business for an owner.')
+    await sendWhatsAppMessage(from, '✖ Cancelled. Send *register* to add a business.')
     return true
   }
 
-  if (text) await sendWhatsAppMessage(from, AGENT_HELP)
+  if (text) await sendAgentMenu(from)
   return true
 }
 
@@ -5858,7 +5880,7 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         [
           '👥 *Field agents*',
           '',
-          'No agents yet. An agent can only add businesses for other people, and never gets approval notices.',
+          'No agents yet. An agent can add their own business or one for an owner, and never gets approval or search notices.',
           '',
           'Add one: *add agent 0771234567*',
         ].join('\n')
@@ -5888,7 +5910,7 @@ async function handleAdminCommand(from: string, text: string): Promise<boolean> 
         ? [
             `✅ *Agent added* · +${result.number}`,
             '',
-            'They can now send *register* to add a business for an owner. Their number is on the agent list only - they do not receive approval or verification notices.',
+            'They can now send *register* to add their own business or one for an owner. Their number is on the agent list only - they do not receive approval, verification or search notices.',
           ].join('\n')
         : `⚠️ ${result.error}`
     )
@@ -11209,6 +11231,17 @@ async function sendConfirmation(from: string, data: ChatSessionData) {
 // should hear when AI comes back, not on every message.
 const AI_NOTICE_TTL_MS = 6 * 60 * 60 * 1000
 
+/** The bot's own copy of the paused-AI notice. The shared renderer still
+ * promises payments, and payments are paused here - a notice must not advertise
+ * a feature that answers "payments are paused". */
+function renderAiPausedNotice(resetAt: Date): string {
+  return (
+    `⏳ Our AI helper has reached its limit for now, so photos, voice notes and smart wording are paused.\n\n` +
+    `It is back in *${formatTimeLeft(resetAt)}* (${harareClock(resetAt)} your time).\n\n` +
+    'Searching, browsing listings and orders all still work normally.'
+  )
+}
+
 async function maybeNoticeAiLimit(from: string): Promise<void> {
   if (!from) return
   const key = `ai_notice:${digitsOnly(from)}`
@@ -11221,7 +11254,7 @@ async function maybeNoticeAiLimit(from: string): Promise<void> {
   const status = await getAiLimitStatus()
   if (!status.limited || !status.resetAt) return
 
-  await sendWhatsAppMessage(from, renderAiLimitNotice(status.resetAt))
+  await sendWhatsAppMessage(from, renderAiPausedNotice(status.resetAt))
   await setBotSetting(key, new Date().toISOString())
 }
 
@@ -11387,8 +11420,11 @@ export async function POST(request: Request) {
         )
 
         // AI out of quota: one short notice with the exact time it is back,
-        // sent alongside the normal reply so nothing else is delayed.
-        maybeNoticeAiLimit(from).catch(() => {})
+        // sent alongside the normal reply so nothing else is delayed. Only a
+        // message that actually needs the AI (a photo or voice note) earns the
+        // notice - sent on every text and tap it reached the whole directory
+        // on each quiet morning, which read as a fault rather than a status.
+        if (mediaKind) maybeNoticeAiLimit(from).catch(() => {})
 
         // Word-for-word inbound record (fail-open) for the admin transcript
         // view. Taps keep the button/list label the human actually saw (the

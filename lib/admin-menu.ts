@@ -53,7 +53,7 @@ export function adminMenuBody(agentCount: number): string {
     'Tap what you need - the typed commands still work too.',
     'Every command with a one-line description: send *commands*.',
     agentCount > 0
-      ? `👥 ${agentCount} field agent${agentCount === 1 ? '' : 's'} can add businesses for owners.`
+      ? `👥 ${agentCount} field agent${agentCount === 1 ? '' : 's'} can add their own business or one for an owner.`
       : 'No field agents yet. Tap *Agents* to add one.',
     '',
     'Owner asked for a change: *edit <business> <field> = <value>* — website, description, categories, city, areas, price, phone, address, catalogue, logo or name.',
