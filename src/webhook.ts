@@ -107,7 +107,7 @@ import { curatedRelatedTerms } from '@wa-directory/shared'
 import { slugify } from '@wa-directory/shared'
 import { zimbabweCities } from '@wa-directory/shared'
 import { validatePhone } from '@wa-directory/shared'
-import { getApprovedCategories, getApprovedAreas, getApprovedAreaNames, matchCategoryAgainst, matchCategoryLearned, findCityLearned, findAreaLearned } from '@wa-directory/shared'
+import { getApprovedCategories, getApprovedAreas, getApprovedAreaNames, matchCategoryAgainst, matchCategoryLearned, findCityLearned, findAreaLearned, categories as bundledCategories } from '@wa-directory/shared'
 import { autoRequestUnapprovedFeatures, adminRequestNotice } from '@wa-directory/shared'
 import {
   pendingVerificationButtons,
@@ -130,7 +130,7 @@ import type { PlanType } from '@wa-directory/shared'
 import { SITE_URL } from '@wa-directory/shared'
 import { digitsOnly } from '@wa-directory/shared'
 import { searchVariants, matchesSearchTerm } from '@wa-directory/shared'
-import { connectedCategoryNames, listingHasCategory, clearCategoryLinkCache, linkCategories, listCategoryConnections, unlinkCategory } from '../lib/category-links.js'
+import { connectedCategoryNames, listingHasCategory, normalizeCategoryName, clearCategoryLinkCache, linkCategories, listCategoryConnections, unlinkCategory } from '../lib/category-links.js'
 import {
   agentNumbers,
   isAgent,
@@ -402,6 +402,19 @@ function fmtAdminNumber(n: string): string {
 // bot questions in between.
 function logOut(to: string, kind: string, body: string) {
   logBotMessage(to, 'out', kind, body).catch(() => {})
+}
+
+/** Search-spelling telemetry: what was typed and what it was taken to mean,
+ * so the keyword dictionary can grow from real traffic. Same transcript log the
+ * admin chat already reads, tagged `typo` and summarised in the daily digest. */
+function logSearchTypo(
+  from: string,
+  typed: string,
+  corrected: string,
+  via: 'category keyword' | 'shop name'
+) {
+  if (!typed || !corrected) return
+  logBotMessage(from, 'out', 'typo', `${typed} → ${corrected} (${via})`).catch(() => {})
 }
 
 setOutboundLogger((to, kind, body, delivery) => {
@@ -1126,6 +1139,175 @@ async function sendGoalAskButtons(from: string, kind: GoalAskKind, word: string,
   )
 }
 
+/** Words of a label, plurals folded ("phones" → "phone") so a plain word
+ * still finds its plural. */
+function matchWords(value: string): string[] {
+  return (value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .map(w => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w))
+}
+
+/** Whole-word/phrase test: "car" is inside "carpenter" as letters, but it is
+ * not a word there, so it must not count as a match. */
+function containsWholePhrase(haystack: string, needle: string): boolean {
+  const h = matchWords(haystack)
+  const n = matchWords(needle)
+  if (!n.length || n.length > h.length) return false
+  for (let i = 0; i + n.length <= h.length; i++) {
+    let hit = true
+    for (let j = 0; j < n.length; j++) {
+      if (h[i + j] !== n[j]) { hit = false; break }
+    }
+    if (hit) return true
+  }
+  return false
+}
+
+/**
+ * Category for a SEARCH term — strict about unrelated words.
+ *
+ * The shared matcher is tuned for owners describing their business ("I sell
+ * cars" → Automotive), where a loose keyword hit helps. Search is the
+ * opposite: "carpenter" contains the keyword "car", so the loose matcher
+ * filed every carpenter search under Automotive and filled the screen with
+ * car washes and mechanics. Only accept a category whose name or keyword
+ * matches the search words exactly, as whole words.
+ */
+function matchCategoryForSearch(
+  term: string,
+  approved: Array<{ name: string; keywords?: string[] | null }>
+): string {
+  const query = (term || '').trim()
+  if (!query) return 'Other'
+  const exact = approved.find(c => c.name.toLowerCase() === query.toLowerCase())
+  if (exact) return exact.name
+  const byName = approved.find(c => containsWholePhrase(c.name, query))
+  if (byName) return byName.name
+  const byKeyword = approved.find(c =>
+    (c.keywords || []).some(k => containsWholePhrase(k, query) || containsWholePhrase(query, k))
+  )
+  if (byKeyword) return byKeyword.name
+  // Hosted category rows do not always carry the bundled keywords, so a
+  // keyword like "mota" or "mbatya" must still reach its trade.
+  const bundled = bundledCategories.find(c =>
+    c.keywords.some(k => containsWholePhrase(k, query) || containsWholePhrase(query, k))
+  )
+  return bundled ? bundled.name : 'Other'
+}
+
+/** Every category keyword (hosted rows plus the bundled list) paired with the
+ * category it belongs to. */
+function categoryKeywordIndex(
+  approved: Array<{ name: string; keywords?: string[] | null }>
+): Array<{ keyword: string; category: string }> {
+  const out: Array<{ keyword: string; category: string }> = []
+  const seen = new Set<string>()
+  const push = (keyword: string, category: string) => {
+    const key = normalizeCategoryName(keyword)
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push({ keyword, category })
+  }
+  for (const c of approved) for (const kw of c.keywords || []) push(kw, c.name)
+  for (const c of bundledCategories) for (const kw of c.keywords || []) push(kw, c.name)
+  return out
+}
+
+/** Names a search in `category` may answer from: the connected family, the
+ * words the searcher used, and every keyword of that category. Keywords count
+ * as names so a shop filed under a keyword wording is still found. */
+async function searchCategoryNames(
+  term: string,
+  category: string,
+  approved: Array<{ name: string; keywords?: string[] | null }>
+): Promise<string[]> {
+  const names = await connectedCategoryNames(term, category)
+  const seen = new Set(names.map(n => normalizeCategoryName(n)))
+  const add = (value: string | null | undefined) => {
+    const name = normalizeCategoryName(value)
+    if (!name || name === 'other' || seen.has(name)) return
+    seen.add(name)
+    names.push(name)
+  }
+  const exact = (category || '').toLowerCase()
+  for (const c of approved) {
+    if (c.name.toLowerCase() === exact) for (const kw of c.keywords || []) add(kw)
+  }
+  for (const c of bundledCategories) {
+    if (c.name.toLowerCase() === exact) for (const kw of c.keywords || []) add(kw)
+  }
+  return names
+}
+
+/** Edit distance, used only to rescue typos. */
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0
+  if (!a.length || !b.length) return Math.max(a.length, b.length)
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      )
+    }
+    prev = cur
+  }
+  return prev[b.length]
+}
+
+/** 0..1 spelling closeness. No containment bonus on purpose: "car" must not be
+ * treated as a typo of "carpenter". */
+function typoScore(a: string, b: string): number {
+  const max = Math.max(a.length, b.length)
+  if (!max) return 0
+  return 1 - editDistance(a, b) / max
+}
+
+/** Closest real wording to a misspelled search, drawn only from category
+ * names and their keywords. A trade that someone spells "capenter" should
+ * list every carpentry business — not guess a company name — so the fix is
+ * always a category word, and every shop filed under that trade comes back.
+ * Best first, and only words that are genuinely close. */
+function closestSpellings(
+  term: string,
+  approved: Array<{ name: string; keywords?: string[] | null }>
+): string[] {
+  const query = normalizeCategoryName(term)
+  if (query.length < 4) return []
+  const scored: Array<{ term: string; score: number }> = []
+  const consider = (value: string | null | undefined) => {
+    const word = normalizeCategoryName(value)
+    if (!word || word.length < 4 || word === query) return
+    if (Math.abs(word.length - query.length) > 3) return
+    const score = typoScore(query, word)
+    // Longer words may be two letters off ("carpentar" → "carpentry"),
+    // short ones must be within one letter.
+    if (score < (query.length >= 7 ? 0.75 : 0.8)) return
+    const existing = scored.find(s => s.term === word)
+    if (existing) {
+      if (score > existing.score) existing.score = score
+      return
+    }
+    scored.push({ term: word, score })
+  }
+  for (const c of approved) {
+    consider(c.name)
+    for (const kw of c.keywords || []) consider(kw)
+  }
+  for (const c of bundledCategories) {
+    consider(c.name)
+    for (const kw of c.keywords) consider(kw)
+  }
+  return scored.sort((a, b) => b.score - a.score).slice(0, 4).map(s => s.term)
+}
+
 function bizMatchesQuery(
   b: BotBusinessRow,
   lowerTerm: string,
@@ -1136,8 +1318,22 @@ function bizMatchesQuery(
   // "tree cutting" and "landscaping" find the same shops.
   const catHit = listingHasCategory(b.category, names)
   // British/American variants: "fertilizer" must still find "Fertiliser".
-  const nameHit = lowerTerm.length >= 3 && matchesSearchTerm(b.name, lowerTerm)
+  // A name word sharing the query's stem also counts, so "carpenter" finds
+  // "Carpentry" — the trade is in the shop's name, just not its exact spelling.
+  const nameHit =
+    lowerTerm.length >= 3 &&
+    (matchesSearchTerm(b.name, lowerTerm) || nameStemHit(b.name, lowerTerm))
   return catHit || nameHit
+}
+
+/** "carpenter" → "Carpentry", "plumber" → "Plumbing": one-word queries match
+ * name words with the same 5+ letter stem. Names only — categories stay strict,
+ * because a loose category hit is what pulled in unrelated trades. */
+function nameStemHit(name: string, query: string): boolean {
+  const q = matchWords(query)
+  if (q.length !== 1 || q[0].length < 5) return false
+  const stem = q[0].slice(0, Math.max(5, q[0].length - 2))
+  return matchWords(name).some(w => w.length >= 5 && w.startsWith(stem))
 }
 
 interface BotResult {
@@ -1326,8 +1522,8 @@ async function emptySearchSuggestions(
 
   const live: { id: string; term: string; title: string }[] = []
   for (const term of candidates) {
-    const cat = matchCategoryAgainst(term, approved)
-    const names = await connectedCategoryNames(term, cat)
+    const cat = matchCategoryForSearch(term, approved)
+    const names = await searchCategoryNames(term, cat, approved)
     if (!scope.some(b => bizMatchesQuery(b, term, names))) continue
     live.push({
       id: `sug_${term.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 16)}`,
@@ -1353,8 +1549,8 @@ async function findRelatedBusinesses(
   const cards: ResultCard[] = []
   const matchedTerms: string[] = []
   for (const t of terms) {
-    const cat = matchCategoryAgainst(t, approved)
-    const names = await connectedCategoryNames(t, cat)
+    const cat = matchCategoryForSearch(t, approved)
+    const names = await searchCategoryNames(t, cat, approved)
     const hit = scope
       .filter(b => !seen.has(b.id) && bizMatchesQuery(b, t, names))
       .sort((a, b) => (b.rating || 0) - (a.rating || 0))[0]
@@ -8956,10 +9152,12 @@ async function runSearchAndReply(
   const { data: scopeRows } = city ? await scopeReq.eq('city', city) : await scopeReq
   const scope = (scopeRows as BotBusinessRow[]) || []
 
-  const category = p.term ? matchCategoryAgainst(p.term, await getApprovedCategories()) : 'Other'
+  const approvedCategories = await getApprovedCategories()
+  const category = p.term ? matchCategoryForSearch(p.term, approvedCategories) : 'Other'
   // A category an admin connected to another answers to both names, so either
-  // search surfaces the same shops.
-  const categoryNames = await connectedCategoryNames(p.term || '', category)
+  // search surfaces the same shops. Its own keywords count too: "mota" and
+  // "mbatya" find Automotive and Clothing without being category names.
+  const categoryNames = await searchCategoryNames(p.term || '', category, approvedCategories)
 
   if (scope.length === 0 && city) {
     // Requested town has no verified businesses at all — fall straight
@@ -9056,8 +9254,8 @@ async function runSearchAndReply(
   if (results.length === 0 && term.length >= 3 && !opts?.correctedFrom) {
     const approvedCats = await getApprovedCategories()
     for (const variant of searchVariants(term).slice(0, 4)) {
-      const variantCategory = matchCategoryAgainst(variant, approvedCats)
-      const variantNames = await connectedCategoryNames(variant, variantCategory)
+      const variantCategory = matchCategoryForSearch(variant, approvedCats)
+      const variantNames = await searchCategoryNames(variant, variantCategory, approvedCats)
       if (scope.some(b => bizMatchesQuery(b, variant, variantNames))) {
         await runSearchAndReply(
           from,
@@ -9078,6 +9276,22 @@ async function runSearchAndReply(
       )
       return
     }
+
+    // Typo rescue: "capenter" → "carpentry". The closest category name or
+    // keyword is searched straight away, which lists every business in that
+    // trade, with a note naming the word that was used instead.
+    for (const spelling of closestSpellings(term, approvedCats)) {
+      const spellingCategory = matchCategoryForSearch(spelling, approvedCats)
+      const spellingNames = await searchCategoryNames(spelling, spellingCategory, approvedCats)
+      if (!scope.some(b => bizMatchesQuery(b, spelling, spellingNames))) continue
+      logSearchTypo(from, p.term, spelling, 'category keyword')
+      await runSearchAndReply(
+        from,
+        { term: spelling, city: p.city, nationwide: p.nationwide, origin: p.origin },
+        { ...opts, correctedFrom: p.term }
+      )
+      return
+    }
   }
 
   results = results.slice(0, MAX_RESULTS)
@@ -9086,9 +9300,13 @@ async function runSearchAndReply(
   // Tell the user which spelling we actually searched (only when the
   // corrected query found something).
   if (opts?.correctedFrom && results.length > 0) {
+    // When the fix came from a trade, say it in trade words: the list below is
+    // every business in that category, not just one shop that happens to fit.
     await sendWhatsAppMessage(
       from,
-      `No results for *${opts.correctedFrom}*. Showing results for *${termDisplay}* instead.`,
+      category !== 'Other'
+        ? `No results for *${opts.correctedFrom}*. Here are all *${category}* businesses instead.`
+        : `No results for *${opts.correctedFrom}*. Showing results for *${termDisplay}* instead.`,
       opts.replyTo
     )
   }

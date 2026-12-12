@@ -31,8 +31,15 @@ export async function compileDailySummary(now = new Date()): Promise<string> {
   const weekAhead = new Date(now.getTime() + 7 * DAY_MS).toISOString()
   const supabase = getSupabase()
 
-  const [searchRes, needRes, orderRes, bizRes, pendingRes, subRes, openOrderRes] = await Promise.all([
+  const [searchRes, typoRes, needRes, orderRes, bizRes, pendingRes, subRes, openOrderRes] = await Promise.all([
     supabase.from('bot_searches').select('term, city').gte('created_at', fromIso).lte('created_at', toIso).limit(500),
+    supabase
+      .from('bot_messages')
+      .select('body')
+      .eq('kind', 'typo')
+      .gte('created_at', fromIso)
+      .lte('created_at', toIso)
+      .limit(200),
     supabase
       .from('work_needs')
       .select('rq_id, item, qty, city, status')
@@ -64,6 +71,7 @@ export async function compileDailySummary(now = new Date()): Promise<string> {
   ])
 
   const searches = (searchRes.data || []) as { term: string | null; city: string | null }[]
+  const typos = (typoRes.data || []) as { body: string | null }[]
   const needs = (needRes.data || []) as { rq_id: string; item: string; qty: string | null; city: string | null; status: string }[]
   const orders = (orderRes.data || []) as { status: string; lines: { price: number | null; qty: number }[] | null }[]
   const biz = (bizRes.data || []) as { name: string; city: string | null; verified: boolean }[]
@@ -95,6 +103,20 @@ export async function compileDailySummary(now = new Date()): Promise<string> {
       const top = [...tally.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
       if (top.length > 0) {
         lines.push(`   ${top.map(([t, c]) => (c > 1 ? `${t} ×${c}` : t)).join(' · ')}`)
+      }
+    }
+    // Misspellings people actually typed, and what they were searched as —
+    // this is the list to mine for new keywords.
+    if (typos.length > 0) {
+      const fixes = new Map<string, number>()
+      for (const t of typos) {
+        const body = (t.body || '').trim()
+        if (body) fixes.set(body, (fixes.get(body) || 0) + 1)
+      }
+      const topFixes = [...fixes.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      lines.push(`✍️ ${typos.length} misspelled search${typos.length === 1 ? '' : 'es'} fixed`)
+      if (topFixes.length > 0) {
+        lines.push(`   ${topFixes.map(([t, c]) => (c > 1 ? `${t} ×${c}` : t)).join(' · ')}`)
       }
     }
     lines.push(`🛒 ${needs.length} need${needs.length === 1 ? '' : 's'} posted`)
